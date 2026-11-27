@@ -3,9 +3,18 @@ psycopg2-binary==2.9.10
 PyMySQL==1.1.1
 pymongo==4.10.1
 firebase-admin==6.6.0
+redis==5.2.1
 PyYAML==6.0.2
 python-dotenv==1.0.1
+tenacity==9.0.0
+
+# Para exponer el conector como servicio HTTP (api/main.py)
+fastapi==0.115.6
+uvicorn==0.34.0
+
+# Opcional: logging centralizado de errores (solo si defines SENTRY_DSN)
+sentry-sdk==2.19.2
 
 # Para pruebas
 pytest==8.3.3
-mongomock==4.2.0
+mongomock==4.2.0.post1

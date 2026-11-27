@@ -7,6 +7,7 @@ from firebase_admin import credentials, firestore
 
 from ..base_adapter import AdaptadorBase
 from ..exceptions import ErrorDeConexion
+from ..reintentos import con_reintentos
 
 
 class AdaptadorFirebase(AdaptadorBase):
@@ -24,6 +25,7 @@ class AdaptadorFirebase(AdaptadorBase):
         except Exception as error:
             raise ErrorDeConexion(f"No se pudo conectar a Firebase: {error}") from error
 
+    @con_reintentos((Exception,), intentos=3)
     def buscar(self, tabla_o_coleccion: str, filtro: dict[str, Any]) -> list[dict[str, Any]]:
         consulta = self.cliente.collection(tabla_o_coleccion)
         for campo, valor in filtro.items():
@@ -36,6 +38,7 @@ class AdaptadorFirebase(AdaptadorBase):
             resultado.append(dato)
         return resultado
 
+    @con_reintentos((Exception,), intentos=3)
     def insertar(self, tabla_o_coleccion: str, datos: dict[str, Any]) -> Any:
         _, referencia = self.cliente.collection(tabla_o_coleccion).add(datos)
         return referencia.id

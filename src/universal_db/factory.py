@@ -10,7 +10,7 @@ from typing import Any
 
 from .base_adapter import AdaptadorBase
 from .exceptions import TipoDeBaseNoSoportado, ErrorDeConfiguracion
-from .adapters import AdaptadorSQL, AdaptadorMongo, AdaptadorFirebase
+from .adapters import AdaptadorSQL, AdaptadorMongo, AdaptadorFirebase, AdaptadorRedis
 
 # Motores SQL que soporta AdaptadorSQL (todos usan la misma clase; solo
 # cambia el driver dentro de la URL de conexión, p. ej. postgresql+psycopg2://...)
@@ -49,7 +49,13 @@ class FabricaAdaptadores:
                 raise ErrorDeConfiguracion(f"La base '{nombre}' (tipo firebase) necesita 'credenciales'")
             return AdaptadorFirebase(ruta_credenciales=credenciales, nombre_app=nombre)
 
+        if tipo == "redis":
+            url = configuracion.get("url")
+            if not url:
+                raise ErrorDeConfiguracion(f"La base '{nombre}' (tipo redis) necesita 'url'")
+            return AdaptadorRedis(url_conexion=url, prefijo_global=configuracion.get("prefijo", ""))
+
         raise TipoDeBaseNoSoportado(
             f"El tipo '{tipo}' no tiene adaptador. Tipos disponibles: "
-            f"{sorted(TIPOS_SQL)} + ['mongodb', 'firebase']"
+            f"{sorted(TIPOS_SQL)} + ['mongodb', 'firebase', 'redis']"
         )

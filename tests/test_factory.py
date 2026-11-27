@@ -32,3 +32,8 @@ def test_mongo_sin_base_lanza_error_de_configuracion():
 def test_postgres_sin_url_lanza_error_de_configuracion():
     with pytest.raises(ErrorDeConfiguracion):
         FabricaAdaptadores.crear("ventas", {"tipo": "postgresql"})
+
+
+def test_redis_sin_url_lanza_error_de_configuracion():
+    with pytest.raises(ErrorDeConfiguracion):
+        FabricaAdaptadores.crear("cache_sesiones", {"tipo": "redis"})

@@ -16,6 +16,11 @@ bases_datos:
     tipo: firebase
     credenciales: ${FIREBASE_CREDENCIALES_PATH}
 
+  cache_sesiones:
+    tipo: redis
+    url: ${REDIS_SESIONES_URL}
+    prefijo: "sesiones:"   # opcional, para separar namespaces dentro del mismo Redis
+
   # Ejemplo de SQLite para pruebas locales sin necesidad de un servidor:
   # cache_local:
   #   tipo: sqlite
