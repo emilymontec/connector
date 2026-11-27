@@ -1,0 +1,37 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: ventas
+      POSTGRES_USER: usuario
+      POSTGRES_PASSWORD: clave
+    ports:
+      - "5432:5432"
+    volumes:
+      - datos_postgres:/var/lib/postgresql/data
+
+  mongo:
+    image: mongo:7
+    ports:
+      - "27017:27017"
+    volumes:
+      - datos_mongo:/data/db
+
+  app:
+    build: .
+    depends_on:
+      - postgres
+      - mongo
+    environment:
+      PG_VENTAS_URL: postgresql+psycopg2://usuario:clave@postgres:5432/ventas
+      MONGO_LOGS_URL: mongodb://mongo:27017
+      # FIREBASE_CREDENCIALES_PATH: /app/credenciales/firebase-admin.json
+    volumes:
+      - ./config:/app/config
+      # - ./credenciales:/app/credenciales   # descomenta si usas Firebase
+
+volumes:
+  datos_postgres:
+  datos_mongo:

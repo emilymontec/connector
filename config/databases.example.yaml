@@ -1,0 +1,22 @@
+# Copia este archivo a "databases.yaml" y ajústalo a tus bases reales.
+# El valor "${ALGO}" se reemplaza con la variable de entorno ALGO (ver .env.example).
+
+bases_datos:
+  ventas:
+    tipo: postgresql
+    url: ${PG_VENTAS_URL}
+    pool_size: 5
+
+  logs:
+    tipo: mongodb
+    url: ${MONGO_LOGS_URL}
+    base: logs
+
+  usuarios:
+    tipo: firebase
+    credenciales: ${FIREBASE_CREDENCIALES_PATH}
+
+  # Ejemplo de SQLite para pruebas locales sin necesidad de un servidor:
+  # cache_local:
+  #   tipo: sqlite
+  #   url: sqlite:///./cache_local.db

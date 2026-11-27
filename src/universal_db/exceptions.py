@@ -1,0 +1,21 @@
+"""Excepciones propias del conector universal."""
+
+
+class ErrorConectorDB(Exception):
+    """Error base para todo lo relacionado con el conector."""
+
+
+class BaseDeDatosNoRegistrada(ErrorConectorDB):
+    """Se pidió una base de datos que no fue registrada en el gestor."""
+
+
+class TipoDeBaseNoSoportado(ErrorConectorDB):
+    """El 'tipo' indicado en la configuración no tiene adaptador."""
+
+
+class ErrorDeConexion(ErrorConectorDB):
+    """No fue posible conectar con la base de datos."""
+
+
+class ErrorDeConfiguracion(ErrorConectorDB):
+    """Falta un dato obligatorio en la configuración (.env o YAML)."""
