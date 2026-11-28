@@ -5,12 +5,21 @@ Redis no es relacional ni documental: es clave-valor. Para que encaje
 en la misma interfaz (buscar/insertar/actualizar/eliminar), este
 adaptador simula "colecciones" usando un prefijo de clave:
 
-    coleccion = "sesiones"  →  claves reales "sesiones:<id>"
+    coleccion = "sesiones"  ->  claves reales "sesiones:<id>"
 
-Cada registro se guarda como un hash de Redis (campo -> valor). El
-filtro de `buscar` se aplica del lado del cliente (Redis no tiene
-"WHERE"), así que esto es apropiado para colecciones pequeñas o para
-usos tipo caché/sesiones, no para búsquedas masivas.
+Cada registro se guarda como JSON bajo una clave simple. El filtro de
+`buscar` se aplica del lado del cliente (Redis no tiene "WHERE"), así
+que esto es apropiado para colecciones pequeñas o para usos tipo
+caché/sesiones, no para búsquedas masivas.
+
+Soporte de Consulta (Fase 2): igual, distinto, mayor_que, menor_que y
+en_lista se evalúan en el cliente tras traer las claves del patrón.
+`contiene` (subcadena en texto) NO está soportado: evaluarlo sobre
+todo el dataset en cliente sería engañoso (costo oculto, sin índice
+posible), así que se declara explícitamente como no soportado y se
+lanza `OperadorNoSoportado` en vez de ejecutarlo "como se pueda".
+`ordenar_por`, `limite`/`desde` y `proyeccion` sí se aplican en
+cliente, después de filtrar.
 """
 
 import json
@@ -21,11 +30,23 @@ import redis
 from redis.exceptions import RedisError
 
 from ..base_adapter import AdaptadorBase
+from ..consulta import Consulta, FiltroCompatible, Operador
 from ..exceptions import ErrorDeConexion
 from ..reintentos import con_reintentos
 
 
 class AdaptadorRedis(AdaptadorBase):
+    OPERADORES_SOPORTADOS = frozenset(
+        {
+            Operador.IGUAL,
+            Operador.DISTINTO,
+            Operador.MAYOR_QUE,
+            Operador.MENOR_QUE,
+            Operador.EN_LISTA,
+        }
+    )
+    # CONTIENE queda fuera a propósito (ver docstring del módulo).
+
     def __init__(self, url_conexion: str, prefijo_global: str = ""):
         try:
             self.cliente = redis.from_url(url_conexion, decode_responses=True)
@@ -41,18 +62,60 @@ class AdaptadorRedis(AdaptadorBase):
     def _patron(self, coleccion: str) -> str:
         return f"{self.prefijo_global}{coleccion}:*"
 
+    def _cumple(self, registro: dict[str, Any], consulta: Consulta) -> bool:
+        for condicion in consulta.condiciones:
+            valor_registro = registro.get(condicion.campo)
+            if condicion.operador is Operador.IGUAL:
+                if valor_registro != condicion.valor:
+                    return False
+            elif condicion.operador is Operador.DISTINTO:
+                if valor_registro == condicion.valor:
+                    return False
+            elif condicion.operador is Operador.MAYOR_QUE:
+                if valor_registro is None or not (valor_registro > condicion.valor):
+                    return False
+            elif condicion.operador is Operador.MENOR_QUE:
+                if valor_registro is None or not (valor_registro < condicion.valor):
+                    return False
+            elif condicion.operador is Operador.EN_LISTA:
+                if valor_registro not in condicion.valor:
+                    return False
+            else:
+                raise AssertionError(f"Operador sin traducción Redis: {condicion.operador}")  # pragma: no cover
+        return True
+
     @con_reintentos((RedisError,), intentos=3)
-    def buscar(self, tabla_o_coleccion: str, filtro: dict[str, Any]) -> list[dict[str, Any]]:
+    def _traer_coleccion(self, tabla_o_coleccion: str) -> list[dict[str, Any]]:
         resultado = []
         for clave in self.cliente.scan_iter(self._patron(tabla_o_coleccion)):
             crudo = self.cliente.get(clave)
             if crudo is None:
                 continue
             registro = json.loads(crudo)
-            if all(registro.get(campo) == valor for campo, valor in filtro.items()):
-                registro["id"] = clave.split(":")[-1]
-                resultado.append(registro)
+            registro["id"] = clave.split(":")[-1]
+            resultado.append(registro)
         return resultado
+
+    def buscar(self, tabla_o_coleccion: str, filtro: FiltroCompatible = None) -> list[dict[str, Any]]:
+        consulta = self._normalizar(filtro)
+        registros = [r for r in self._traer_coleccion(tabla_o_coleccion) if self._cumple(r, consulta)]
+
+        if consulta.ordenar_por:
+            registros.sort(
+                key=lambda r: r.get(consulta.ordenar_por.campo),
+                reverse=(consulta.ordenar_por.direccion == "desc"),
+            )
+
+        if consulta.desde is not None or consulta.limite is not None:
+            inicio = consulta.desde or 0
+            fin = inicio + consulta.limite if consulta.limite is not None else None
+            registros = registros[inicio:fin]
+
+        if consulta.proyeccion:
+            campos = set(consulta.proyeccion) | {"id"}
+            registros = [{campo: valor for campo, valor in r.items() if campo in campos} for r in registros]
+
+        return registros
 
     @con_reintentos((RedisError,), intentos=3)
     def insertar(self, tabla_o_coleccion: str, datos: dict[str, Any]) -> Any:
@@ -61,8 +124,9 @@ class AdaptadorRedis(AdaptadorBase):
         return id_registro
 
     @con_reintentos((RedisError,), intentos=3)
-    def actualizar(self, tabla_o_coleccion: str, filtro: dict[str, Any], datos: dict[str, Any]) -> int:
-        coincidencias = self.buscar(tabla_o_coleccion, filtro)
+    def actualizar(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> int:
+        consulta = self._normalizar(filtro)
+        coincidencias = [r for r in self._traer_coleccion(tabla_o_coleccion) if self._cumple(r, consulta)]
         for registro in coincidencias:
             id_registro = registro.pop("id")
             registro.update(datos)
@@ -70,8 +134,9 @@ class AdaptadorRedis(AdaptadorBase):
         return len(coincidencias)
 
     @con_reintentos((RedisError,), intentos=3)
-    def eliminar(self, tabla_o_coleccion: str, filtro: dict[str, Any]) -> int:
-        coincidencias = self.buscar(tabla_o_coleccion, filtro)
+    def eliminar(self, tabla_o_coleccion: str, filtro: FiltroCompatible) -> int:
+        consulta = self._normalizar(filtro)
+        coincidencias = [r for r in self._traer_coleccion(tabla_o_coleccion) if self._cumple(r, consulta)]
         for registro in coincidencias:
             self.cliente.delete(self._clave(tabla_o_coleccion, registro["id"]))
         return len(coincidencias)

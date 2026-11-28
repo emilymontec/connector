@@ -5,18 +5,36 @@ PostgreSQL, MySQL/MariaDB, SQLite, SQL Server, etc.
 Se usa un solo adaptador para todas porque SQLAlchemy ya resuelve las
 diferencias de dialecto (comillas, tipos, parámetros...). Lo único que
 cambia entre motores es la URL de conexión.
+
+Soporta el contrato de Consulta completo (Fase 2): todos los
+operadores, `ordenar_por`, paginación `limite`/`desde` (con OFFSET) y
+`proyeccion` de columnas.
 """
 
 from typing import Any
 
 from sqlalchemy import Table, MetaData, create_engine, select, insert, update, delete, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 
 from ..base_adapter import AdaptadorBase
+from ..consulta import Consulta, FiltroCompatible, Operador
 from ..exceptions import ErrorDeConexion
 
 
 class AdaptadorSQL(AdaptadorBase):
+    # SQLAlchemy puede expresar los seis operadores de forma directa.
+    OPERADORES_SOPORTADOS = frozenset(
+        {
+            Operador.IGUAL,
+            Operador.DISTINTO,
+            Operador.MAYOR_QUE,
+            Operador.MENOR_QUE,
+            Operador.EN_LISTA,
+            Operador.CONTIENE,
+        }
+    )
+
     def __init__(self, url_conexion: str, pool_size: int = 5, echo: bool = False):
         try:
             self.motor: Engine = create_engine(url_conexion, pool_size=pool_size, echo=echo)
@@ -33,14 +51,53 @@ class AdaptadorSQL(AdaptadorBase):
         # así no hay que declarar modelos a mano para cada tabla.
         return Table(nombre_tabla, self.metadata, autoload_with=self.motor)
 
-    def buscar(self, tabla_o_coleccion: str, filtro: dict[str, Any]) -> list[dict[str, Any]]:
+    def _condicion_sql(self, tabla: Table, condicion):
+        columna = tabla.c[condicion.campo]
+        valor = condicion.valor
+        if condicion.operador is Operador.IGUAL:
+            return columna == valor
+        if condicion.operador is Operador.DISTINTO:
+            return columna != valor
+        if condicion.operador is Operador.MAYOR_QUE:
+            return columna > valor
+        if condicion.operador is Operador.MENOR_QUE:
+            return columna < valor
+        if condicion.operador is Operador.EN_LISTA:
+            return columna.in_(valor)
+        if condicion.operador is Operador.CONTIENE:
+            return columna.contains(valor)
+        raise AssertionError(f"Operador sin traducción SQL: {condicion.operador}")  # pragma: no cover
+
+    def _aplicar_consulta(self, sentencia, tabla: Table, consulta: Consulta):
+        for condicion in consulta.condiciones:
+            sentencia = sentencia.where(self._condicion_sql(tabla, condicion))
+        return sentencia
+
+    def buscar(self, tabla_o_coleccion: str, filtro: FiltroCompatible = None) -> list[dict[str, Any]]:
+        consulta = self._normalizar(filtro)
         tabla = self._tabla(tabla_o_coleccion)
-        consulta = select(tabla)
-        for columna, valor in filtro.items():
-            consulta = consulta.where(tabla.c[columna] == valor)
+
+        if consulta.proyeccion:
+            columnas = [tabla.c[campo] for campo in consulta.proyeccion]
+            sentencia = select(*columnas)
+        else:
+            sentencia = select(tabla)
+
+        sentencia = self._aplicar_consulta(sentencia, tabla, consulta)
+
+        if consulta.ordenar_por:
+            columna_orden = tabla.c[consulta.ordenar_por.campo]
+            sentencia = sentencia.order_by(
+                columna_orden.desc() if consulta.ordenar_por.direccion == "desc" else columna_orden.asc()
+            )
+
+        if consulta.limite is not None:
+            sentencia = sentencia.limit(consulta.limite)
+        if consulta.desde is not None:
+            sentencia = sentencia.offset(consulta.desde)
 
         with self.motor.connect() as conexion:
-            filas = conexion.execute(consulta).mappings().all()
+            filas = conexion.execute(sentencia).mappings().all()
             return [dict(fila) for fila in filas]
 
     def insertar(self, tabla_o_coleccion: str, datos: dict[str, Any]) -> Any:
@@ -51,21 +108,21 @@ class AdaptadorSQL(AdaptadorBase):
             claves = resultado.inserted_primary_key
             return claves[0] if claves else None
 
-    def actualizar(self, tabla_o_coleccion: str, filtro: dict[str, Any], datos: dict[str, Any]) -> int:
+    def actualizar(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> int:
+        consulta = self._normalizar(filtro)
         tabla = self._tabla(tabla_o_coleccion)
         sentencia = update(tabla).values(**datos)
-        for columna, valor in filtro.items():
-            sentencia = sentencia.where(tabla.c[columna] == valor)
+        sentencia = self._aplicar_consulta(sentencia, tabla, consulta)
 
         with self.motor.begin() as conexion:
             resultado = conexion.execute(sentencia)
             return resultado.rowcount
 
-    def eliminar(self, tabla_o_coleccion: str, filtro: dict[str, Any]) -> int:
+    def eliminar(self, tabla_o_coleccion: str, filtro: FiltroCompatible) -> int:
+        consulta = self._normalizar(filtro)
         tabla = self._tabla(tabla_o_coleccion)
         sentencia = delete(tabla)
-        for columna, valor in filtro.items():
-            sentencia = sentencia.where(tabla.c[columna] == valor)
+        sentencia = self._aplicar_consulta(sentencia, tabla, consulta)
 
         with self.motor.begin() as conexion:
             resultado = conexion.execute(sentencia)

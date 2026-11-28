@@ -1,0 +1,14 @@
+# Dependencias solo para desarrollo / CI, además de requirements.txt.
+-r requirements.txt
+
+# Pruebas de integración contra bases reales y efímeras (Fase 1)
+testcontainers[postgres,mongodb]==4.9.0
+psycopg2-binary==2.9.10  # ya está en requirements.txt, se repite por claridad
+
+# Cobertura
+pytest-cov==6.0.0
+
+# Calidad de código
+ruff==0.8.4
+mypy==1.13.0
+pre-commit==4.0.1

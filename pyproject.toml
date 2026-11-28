@@ -1,0 +1,44 @@
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]  # el formateador de ruff ya se encarga del largo de línea
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+# Se mantiene permisivo en cuerpos de función por ahora (proyecto joven);
+# lo importante en esta fase es atrapar errores de tipos en las firmas públicas.
+disallow_untyped_defs = false
+check_untyped_defs = true
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+markers = [
+    "integracion: pruebas que requieren Docker (testcontainers) para levantar bases reales",
+]
+addopts = "-ra"
+
+[tool.coverage.run]
+source = ["src/universal_db"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+exclude_lines = [
+    "pragma: no cover",
+    "raise AssertionError",
+    "if TYPE_CHECKING:",
+]

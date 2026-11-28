@@ -19,3 +19,11 @@ class ErrorDeConexion(ErrorConectorDB):
 
 class ErrorDeConfiguracion(ErrorConectorDB):
     """Falta un dato obligatorio en la configuración (.env o YAML)."""
+
+
+class OperadorNoSoportado(ErrorConectorDB):
+    """La Consulta pide un operador que este adaptador/motor no puede ejecutar.
+
+    Por ejemplo: `contiene` en Redis, o en un motor que no tiene forma
+    razonable de hacer búsqueda de subcadena sin traer todo a memoria.
+    """

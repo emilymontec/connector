@@ -135,6 +135,56 @@ automáticamente la próxima vez que llames `cargar_desde_config()`.
 1. Crea `src/universal_db/adapters/mi_adaptador.py` heredando de `AdaptadorBase` e implementando los 6 métodos.
 2. Regístralo en `src/universal_db/adapters/__init__.py`.
 3. Agrega una rama para ese `tipo` en `factory.py`.
+4. Declara en `OPERADORES_SOPORTADOS` qué operadores de `Consulta` puede traducir tu motor (ver sección siguiente).
+
+### Contrato de consulta unificado (`Consulta`)
+
+`buscar`, `actualizar` y `eliminar` siguen aceptando el diccionario
+simple de siempre (`{"columna": valor}`, interpretado como igualdad),
+pero ahora también aceptan un objeto `Consulta` con operadores, orden,
+paginación y proyección de campos — **la misma consulta funciona igual
+en SQL, Mongo, Redis o Firebase**, sin reescribirla por motor:
+
+```python
+from universal_db.consulta import Consulta
+
+consulta = (
+    Consulta()
+    .mayor_que("edad", 18)
+    .en_lista("pais", ["CO", "MX"])
+    .ordenar("edad", "desc")
+    .paginar(limite=20, desde=0)
+    .seleccionar("nombre", "edad")
+)
+
+usuarios = gestor.obtener("ventas").buscar("usuarios", consulta)
+```
+
+Operadores disponibles: `igual`, `distinto`, `mayor_que`, `menor_que`,
+`en_lista`, `contiene` (subcadena en texto).
+
+No todos los motores pueden ejecutar los seis operadores de forma
+razonable. Si pides uno que el motor no soporta, se lanza
+`OperadorNoSoportado` con un mensaje claro, en vez de fallar en
+silencio o con un error oscuro del driver:
+
+| Operador     | SQL (SQLAlchemy) | MongoDB | Redis | Firebase |
+|--------------|:---:|:---:|:---:|:---:|
+| `igual`      | ✅ | ✅ | ✅ | ✅ |
+| `distinto`   | ✅ | ✅ | ✅ | ✅ |
+| `mayor_que`  | ✅ | ✅ | ✅ | ✅ |
+| `menor_que`  | ✅ | ✅ | ✅ | ✅ |
+| `en_lista`   | ✅ | ✅ | ✅ | ✅ |
+| `contiene`   | ✅ | ✅ | ❌ | ❌ |
+| `ordenar_por`| ✅ | ✅ | ✅ (en cliente) | ✅ |
+| `limite`/`desde` | ✅ (`LIMIT`/`OFFSET`) | ✅ (`.limit()`/`.skip()`) | ✅ (en cliente) | ✅ (`.limit()`/`.offset()`) |
+| `proyeccion` | ✅ | ✅ | ✅ (en cliente) | ✅ (`.select()`) |
+
+`contiene` no está soportado en Redis ni Firebase a propósito: ninguno
+de los dos tiene una forma eficiente de buscar subcadenas (Redis lo
+tendría que hacer trayendo todo a memoria; Firestore no tiene operador
+de subcadena nativo), así que en vez de simularlo mal se rechaza con
+un error explícito.
 
 ## 5. Despliegue
 
@@ -237,12 +287,40 @@ Endpoints disponibles:
 
 Ejemplo: `POST /ventas/pedidos/buscar` con `{"filtro": {"estado": "pagado"}}`.
 
-## 9. Integración continua (CI)
+## 9. Integración continua (CI) y calidad de código
 
-El archivo `.github/workflows/tests.yml` corre `pytest` automáticamente
-en cada `push` o `pull request`, en cualquier rama. No necesitas
-configurar nada adicional: en cuanto subas el proyecto a GitHub, el
-workflow se activa solo.
+El archivo `.github/workflows/ci.yml` corre en cada `push` o `pull
+request` a `main`, con tres jobs independientes:
+
+1. **`lint`**: `ruff check`, `ruff format --check` y `mypy` sobre `src/` y `tests/`.
+2. **`pruebas_unitarias`**: `pytest` sobre todo menos `tests/integracion`, con cobertura (`pytest-cov`) y falla si baja de 80% (`--cov-fail-under=80`).
+3. **`pruebas_integracion`**: corre solo `tests/integracion`, que usa `testcontainers` para levantar Postgres, MongoDB y Redis **reales y efímeros** (requiere Docker en el runner). Es más lenta a propósito, por eso está separada del job de unitarias.
+
+Para correrlo localmente:
+
+```bash
+pip install -r requirements-dev.txt
+
+# Rápido, sin Docker:
+pytest tests --ignore=tests/integracion --cov=src/universal_db --cov-report=term-missing
+
+# Con Docker corriendo, bases reales:
+pytest tests/integracion -m integracion -v
+
+# Lint y tipos:
+ruff check src tests
+mypy src/universal_db
+```
+
+### pre-commit
+
+`.pre-commit-config.yaml` corre `ruff` (lint + formato) antes de cada
+commit. Para activarlo una sola vez por clon del repo:
+
+```bash
+pip install pre-commit
+pre-commit install
+```
 
 ## 10. Logging y monitoreo (Sentry opcional)
 
@@ -275,13 +353,17 @@ etc.) vengan del gestor de secretos en vez de un archivo `.env` local.
 
 ## 13. Pendientes / lo que deberías revisar según tu caso
 
-Lo que ya estaba en el roadmap original se implementó (reintentos,
-Saga, Redis, API HTTP, CI, logging). Lo que sigue abierto:
+Fases 1 (pruebas de integración y calidad) y 2 (contrato de consultas
+unificado) del roadmap ya están implementadas: `testcontainers`, CI
+con jobs separados, cobertura mínima 80%, ruff/mypy/pre-commit, y el
+objeto `Consulta` con operadores/orden/paginación/proyección en los 4
+adaptadores. Lo que sigue abierto (Fase 3 en adelante):
 
-- **Más motores NoSQL**: DynamoDB y Elasticsearch no están implementados todavía (no eran parte del stack de Emily). El patrón para agregarlos es el mismo que con Redis: un adaptador nuevo en `adapters/` + una rama en `factory.py`.
+- **Paginación por cursor**: hoy `limite`/`desde` en SQL usa `OFFSET` y en Mongo `.skip()`, que se vuelven lentos en tablas/colecciones muy grandes. La Fase 3 del roadmap pide paginación por cursor como alternativa.
+- **`buscar()` no tiene un tope por defecto**: si no pasas `limite`, se devuelven todos los registros que cumplen el filtro. Para colecciones grandes esto puede agotar memoria.
+- **Más motores NoSQL**: DynamoDB y Elasticsearch no están implementados todavía. El patrón para agregarlos es el mismo que con Redis: un adaptador nuevo en `adapters/` + una rama en `factory.py` + declarar `OPERADORES_SOPORTADOS`.
 - **Rotación automática de credenciales**: el proyecto ya es compatible con gestores de secretos (ver sección 11), pero no incluye lógica propia de rotación; eso lo maneja la plataforma de despliegue (AWS/GCP/Vault), no el código.
-- **Autenticación en la API HTTP**: `api/main.py` no tiene autenticación todavía (ni API key ni JWT). Si vas a exponerla fuera de tu red interna, agrega un middleware de autenticación antes de desplegarla.
-- **Paginación en `buscar`**: hoy `buscar` siempre devuelve todos los resultados que cumplen el filtro. Para colecciones grandes conviene agregar límite y cursor/offset.
+- **Autenticación en la API HTTP**: `api/main.py` no tiene autenticación todavía (ni API key ni JWT) — eso es Fase 4 del roadmap, no Fase 3.
 
 ## 14. Estructura de archivos
 
@@ -289,25 +371,37 @@ Saga, Redis, API HTTP, CI, logging). Lo que sigue abierto:
 universal-db-connector/
 ├── README.md
 ├── requirements.txt
+├── requirements-dev.txt
+├── pyproject.toml              # config de ruff, mypy, pytest y cobertura
+├── .pre-commit-config.yaml
 ├── .env.example
 ├── Dockerfile
 ├── docker-compose.yml
 ├── .github/
 │   └── workflows/
-│       └── tests.yml
+│       └── ci.yml               # lint + pruebas unitarias + pruebas de integración
 ├── api/
 │   └── main.py
 ├── config/
 │   └── databases.example.yaml
 ├── examples/
-│   └── ejemplo_basico.py
+│   ├── ejemplo_basico.py
+│   └── ejemplo_consulta.py       # ejemplo del contrato de Consulta (Fase 2)
 ├── tests/
+│   ├── conftest.py
 │   ├── test_manager.py
 │   ├── test_factory.py
-│   └── test_saga.py
+│   ├── test_saga.py
+│   └── integracion/              # requieren Docker (testcontainers)
+│       ├── conftest.py
+│       ├── test_sql_adapter_integracion.py
+│       ├── test_mongo_adapter_integracion.py
+│       ├── test_redis_adapter_integracion.py
+│       └── test_consulta_comparada.py
 └── src/universal_db/
     ├── __init__.py
     ├── base_adapter.py
+    ├── consulta.py                # Consulta/Condicion/Orden/Operador (Fase 2)
     ├── config.py
     ├── factory.py
     ├── manager.py
