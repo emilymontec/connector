@@ -35,3 +35,25 @@ class ErrorDeConsulta(ErrorConectorDB):
     Por ejemplo: pedir paginación por cursor sin haber definido un orden,
     o combinar `desde` (OFFSET) con `cursor` en la misma consulta.
     """
+
+
+class ErrorDeSeguridad(ErrorConectorDB):
+    """Un nombre de tabla/columna no cumple el formato permitido.
+
+    Se lanza en vez de dejar pasar el valor tal cual al motor: nombres de
+    tabla/columna no se pueden parametrizar como los valores normales, así
+    que si vienen de afuera (por ejemplo, de la URL o el body de la API
+    HTTP) hay que validarlos contra un patrón seguro antes de usarlos.
+    """
+
+
+class ErrorDeAutenticacion(ErrorConectorDB):
+    """La API key/credencial no es válida o no vino en la petición."""
+
+
+class ErrorDePermiso(ErrorConectorDB):
+    """El cliente autenticado no tiene permiso para esta operación."""
+
+
+class ErrorLimiteDePeticionesExcedido(ErrorConectorDB):
+    """El cliente superó su límite de peticiones por minuto (rate limit)."""

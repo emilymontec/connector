@@ -15,13 +15,13 @@
  
 **Objetivo:** demostrar que cada adaptador funciona contra bases reales, no solo contra simulaciones.
  
-- [ ] Agregar `testcontainers` y levantar Postgres, MongoDB y Redis efímeros durante las pruebas.
-- [ ] Crear `tests/integracion/` con pruebas de `buscar`, `insertar`, `actualizar` y `eliminar` para cada adaptador.
-- [ ] Probar casos de error: base caída, credenciales incorrectas, tabla o colección inexistente.
-- [ ] Configurar en CI un job de integración separado del de pruebas unitarias (que corra más lento).
-- [ ] Medir cobertura de código con `pytest-cov` y fijar un mínimo (por ejemplo, 80%).
-- [ ] Agregar `ruff` (linter y formateador) y `mypy` (revisión de tipos) al pipeline de CI.
-- [ ] Agregar pre-commit hooks para correr `ruff` antes de cada commit.
+- [x] Agregar `testcontainers` y levantar Postgres, MongoDB y Redis efímeros durante las pruebas.
+- [x] Crear `tests/integracion/` con pruebas de `buscar`, `insertar`, `actualizar` y `eliminar` para cada adaptador.
+- [x] Probar casos de error: base caída, credenciales incorrectas, tabla o colección inexistente.
+- [x] Configurar en CI un job de integración separado del de pruebas unitarias (que corra más lento).
+- [x] Medir cobertura de código con `pytest-cov` y fijar un mínimo (por ejemplo, 80%).
+- [x] Agregar `ruff` (linter y formateador) y `mypy` (revisión de tipos) al pipeline de CI.
+- [x] Agregar pre-commit hooks para correr `ruff` antes de cada commit.
 **Criterio de éxito:** el pipeline de CI corre pruebas contra bases reales y falla si algún adaptador se rompe.
  
 ---
@@ -30,13 +30,13 @@
  
 **Objetivo:** que las mismas consultas funcionen igual en todos los motores.
  
-- [ ] Definir un objeto `Consulta` que reemplace al diccionario simple del filtro.
-- [ ] Soportar operadores: `igual`, `distinto`, `mayor_que`, `menor_que`, `en_lista`, `contiene` (texto).
-- [ ] Soportar `ordenar_por` con dirección ascendente o descendente.
-- [ ] Soportar `limite` y `desde` (paginación por desplazamiento).
-- [ ] Soportar selección de campos (`proyeccion`) para no traer columnas o campos innecesarios.
-- [ ] Documentar qué operadores soporta cada adaptador, y lanzar un error claro si una consulta pide algo que el motor no puede hacer (por ejemplo, `contiene` en Redis).
-- [ ] Agregar pruebas que comparen los resultados de la misma consulta en Postgres y Mongo.
+- [x] Definir un objeto `Consulta` que reemplace al diccionario simple del filtro.
+- [x] Soportar operadores: `igual`, `distinto`, `mayor_que`, `menor_que`, `en_lista`, `contiene` (texto).
+- [x] Soportar `ordenar_por` con dirección ascendente o descendente.
+- [x] Soportar `limite` y `desde` (paginación por desplazamiento).
+- [x] Soportar selección de campos (`proyeccion`) para no traer columnas o campos innecesarios.
+- [x] Documentar qué operadores soporta cada adaptador, y lanzar un error claro si una consulta pide algo que el motor no puede hacer (por ejemplo, `contiene` en Redis).
+- [x] Agregar pruebas que comparen los resultados de la misma consulta en Postgres y Mongo.
 **Criterio de éxito:** una misma consulta produce el mismo resultado en Postgres y en Mongo.
  
 ---
@@ -59,13 +59,13 @@
  
 **Objetivo:** que el servicio pueda exponerse sin riesgo.
  
-- [ ] Agregar autenticación a la API HTTP con API key por cliente, o JWT.
-- [ ] Definir permisos por cliente: qué bases, tablas y operaciones puede usar (lectura, escritura, eliminación).
-- [ ] Validar nombres de tabla y columna contra una lista permitida en el adaptador SQL, para evitar inyección.
-- [ ] Agregar límite de peticiones por cliente (rate limiting).
-- [ ] Ocultar campos sensibles configurables (por ejemplo, contraseñas o tokens) en las respuestas y en los logs.
-- [ ] Registrar auditoría de operaciones de escritura y eliminación: quién, qué, cuándo.
-- [ ] Hacer una revisión de seguridad con `bandit` y `pip-audit` en CI.
+- [x] Agregar autenticación a la API HTTP con API key por cliente, o JWT.
+- [x] Definir permisos por cliente: qué bases, tablas y operaciones puede usar (lectura, escritura, eliminación).
+- [x] Validar nombres de tabla y columna contra una lista permitida en el adaptador SQL, para evitar inyección.
+- [x] Agregar límite de peticiones por cliente (rate limiting).
+- [x] Ocultar campos sensibles configurables (por ejemplo, contraseñas o tokens) en las respuestas y en los logs.
+- [x] Registrar auditoría de operaciones de escritura y eliminación: quién, qué, cuándo.
+- [x] Hacer una revisión de seguridad con `bandit` y `pip-audit` en CI.
 **Criterio de éxito:** ninguna petición sin credenciales válidas llega a una base de datos, y cada cliente solo puede hacer lo que tiene permitido.
  
 ---

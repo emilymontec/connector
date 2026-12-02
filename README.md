@@ -400,26 +400,32 @@ levantar la API incluida en `api/main.py`:
 uvicorn api.main:app --reload --port 8000
 ```
 
+Antes necesitas `config/clientes.yaml` (copia `config/clientes.example.yaml`)
+con al menos un cliente — ver sección 12 (Seguridad), porque **todos los
+endpoints salvo `/salud` requieren el header `X-API-Key`**.
+
 Endpoints disponibles:
 
-| Método | Ruta                              | Uso                                      |
-|--------|------------------------------------|-------------------------------------------|
-| GET    | `/salud`                            | Estado de todas las conexiones            |
-| POST   | `/{base}/{coleccion}/buscar`        | Body: `{"filtro": {...}}`                 |
-| POST   | `/{base}/{coleccion}`               | Body: `{"datos": {...}}` (insertar)       |
-| PUT    | `/{base}/{coleccion}`               | Body: `{"filtro": {...}, "datos": {...}}` |
-| DELETE | `/{base}/{coleccion}`               | Body: `{"filtro": {...}}`                 |
+| Método | Ruta                              | Uso                                      | Requiere API key |
+|--------|------------------------------------|-------------------------------------------|:---:|
+| GET    | `/salud`                            | Estado de todas las conexiones            | No |
+| POST   | `/{base}/{coleccion}/buscar`        | Body: `{"filtro": {...}}`                 | Sí |
+| POST   | `/{base}/{coleccion}`               | Body: `{"datos": {...}}` (insertar)       | Sí |
+| PUT    | `/{base}/{coleccion}`               | Body: `{"filtro": {...}, "datos": {...}}` | Sí |
+| DELETE | `/{base}/{coleccion}`               | Body: `{"filtro": {...}}`                 | Sí |
 
-Ejemplo: `POST /ventas/pedidos/buscar` con `{"filtro": {"estado": "pagado"}}`.
+Ejemplo: `POST /ventas/pedidos/buscar` con header `X-API-Key: <tu-api-key>` y
+body `{"filtro": {"estado": "pagado"}}`.
 
 ## 9. Integración continua (CI) y calidad de código
 
 El archivo `.github/workflows/ci.yml` corre en cada `push` o `pull
-request` a `main`, con tres jobs independientes:
+request` a `main`, con cuatro jobs independientes:
 
 1. **`lint`**: `ruff check`, `ruff format --check` y `mypy` sobre `src/` y `tests/`.
-2. **`pruebas_unitarias`**: `pytest` sobre todo menos `tests/integracion`, con cobertura (`pytest-cov`) y falla si baja de 80% (`--cov-fail-under=80`).
-3. **`pruebas_integracion`**: corre solo `tests/integracion`, que usa `testcontainers` para levantar Postgres, MongoDB y Redis **reales y efímeros** (requiere Docker en el runner). Es más lenta a propósito, por eso está separada del job de unitarias.
+2. **`seguridad`** (Fase 4): `bandit` (busca patrones de código inseguro, como `eval` o SQL armado por concatenación) y `pip-audit` (busca CVEs conocidos en las dependencias instaladas).
+3. **`pruebas_unitarias`**: `pytest` sobre todo menos `tests/integracion`, con cobertura (`pytest-cov`) y falla si baja de 80% (`--cov-fail-under=80`).
+4. **`pruebas_integracion`**: corre solo `tests/integracion`, que usa `testcontainers` para levantar Postgres, MongoDB y Redis **reales y efímeros** (requiere Docker en el runner). Es más lenta a propósito, por eso está separada del job de unitarias.
 
 Para correrlo localmente:
 
@@ -436,6 +442,10 @@ pytest tests/integracion -m integracion -v
 ruff check src tests benchmarks
 ruff format --check src tests benchmarks
 mypy src/universal_db
+
+# Seguridad:
+bandit -r src/universal_db -ll
+pip-audit
 ```
 
 > Nota sobre la cobertura: el umbral del 80% (`fail_under` en
@@ -480,28 +490,124 @@ que no hace falta cambiar código, solo configurar en la plataforma de
 despliegue que esas variables (`PG_VENTAS_URL`, `MONGO_LOGS_URL`,
 etc.) vengan del gestor de secretos en vez de un archivo `.env` local.
 
-## 12. Seguridad (importante antes de usar en producción)
+## 12. Seguridad (Fase 4)
 
-- Crea un usuario de base de datos distinto para la app, con solo los permisos que necesita (nunca uses el usuario administrador).
-- No construyas consultas SQL concatenando texto que venga de un usuario externo; si en algún punto permites que el nombre de tabla o columna venga de afuera, valídalo contra una lista fija de nombres permitidos.
-- Guarda `firebase-admin.json` y el `.env` fuera del control de versiones (ya están en `.gitignore`).
+### Autenticación por API key y permisos por cliente
+
+Cada cliente de la API HTTP (una app, un equipo, un servicio) se
+registra en `config/clientes.yaml` (copia `config/clientes.example.yaml`),
+con su API key real resuelta desde `.env` (igual que `databases.yaml`
+resuelve las credenciales de las bases) y qué puede hacer:
+
+```yaml
+clientes:
+  app_movil:
+    api_key: ${API_KEY_APP_MOVIL}
+    permisos:
+      ventas:
+        tablas: [pedidos]              # o "*" para todas las tablas de esa base
+        operaciones: [buscar, insertar] # subconjunto de: buscar, insertar, actualizar, eliminar
+```
+
+Toda petición a `/{base}/{coleccion}/...` (salvo `/salud`) debe traer el
+header `X-API-Key`. Sin header o con una key que no coincide con
+ninguna configurada → `401`. Con una key válida pero sin permiso para
+esa base/tabla/operación → `403`.
+
+El roadmap pedía "API key por cliente, o JWT"; se eligió API key porque
+resuelve el mismo problema sin añadir una dependencia nueva. Si más
+adelante hace falta JWT, el único punto que habría que tocar es
+`ControlAcceso.autenticar()` en `src/universal_db/auth.py` — el resto
+(permisos, rate limit, auditoría) no depende de cómo se autenticó el
+cliente.
+
+### Límite de peticiones (rate limiting)
+
+Configurable con la variable de entorno `RATE_LIMIT_POR_MINUTO`
+(por defecto 60). Al superarlo, la API responde `429`.
+
+**Nota honesta sobre el alcance**: el contador (`LimitadorPeticiones`,
+en `src/universal_db/rate_limit.py`) vive en memoria, por proceso. Si
+corres la API con varios workers o varias réplicas, cada uno lleva su
+propio contador, así que el límite real termina siendo
+`RATE_LIMIT_POR_MINUTO × número de procesos`. Para un límite exacto en
+ese escenario, el contador tendría que vivir en un sitio compartido
+(Redis con `INCR`/`EXPIRE`, por ejemplo) — queda fuera del alcance de
+esta primera versión, documentado a propósito en vez de prometer algo
+que no se garantiza.
+
+### Validación de nombres de tabla/columna (anti-inyección)
+
+`AdaptadorSQL` valida cualquier nombre de tabla o columna (venga de
+`buscar`, `insertar`, `actualizar`, `eliminar`, `ordenar_por` o
+`proyeccion`) contra un patrón seguro (letras, dígitos y `_`, sin
+empezar por dígito) **antes** de pasarlo a SQLAlchemy, y lanza
+`ErrorDeSeguridad` si no cumple. Esto importa especialmente porque en
+la API HTTP el nombre de tabla/colección viene de la URL
+(`/{base}/{coleccion}/...`), así que es terreno 100% controlado por
+quien llama; los valores normales de un filtro SÍ se parametrizan de
+forma segura (eso ya lo hacía SQLAlchemy desde la Fase 2), pero los
+**identificadores** (nombres de tabla/columna) no se pueden
+parametrizar de la misma forma, así que hacía falta esta validación
+aparte.
+
+### Ocultar campos sensibles
+
+Una base puede declarar `campos_sensibles` en el YAML:
+
+```yaml
+bases_datos:
+  usuarios:
+    tipo: postgresql
+    url: ${PG_USUARIOS_URL}
+    campos_sensibles: [password, token_sesion]
+```
+
+Con eso, `buscar()`/`iterar()` devuelven esos campos como `"***"` en
+vez del valor real (lo que se guarda en la base no se toca, solo lo que
+sale), y el log de auditoría (ver siguiente punto) también los redacta
+antes de escribir la línea. Es un envoltorio transparente
+(`AdaptadorConRedaccion`, en `src/universal_db/redaccion.py`), igual que
+la caché de la Fase 3: si no lo configuras, nada cambia.
+
+### Auditoría de escrituras
+
+Cada `insertar`/`actualizar`/`eliminar` hecho a través de la API HTTP
+queda en el log (`src/universal_db/auditoria.py`), con quién (el
+cliente autenticado), qué (operación, base, tabla, filtro/datos — ya
+redactados), y cuándo (timestamp UTC), en una línea de texto con un
+JSON embebido, lista para que una plataforma de logs la indexe:
+
+```
+2026-11-29 ... | INFO | universal_db.auditoria | auditoria {"cuando": "...", "quien": "app_movil", "operacion": "insertar", "base": "ventas", "tabla": "pedidos", "filtro": null, "datos": {"estado": "pendiente"}, "resultado": {"id": 42}}
+```
+
+La auditoría vive en la capa de la API (no dentro de los adaptadores)
+a propósito: un adaptador no sabe "quién" llama, esa identidad solo
+existe donde sí se ve la petición HTTP entrante.
+
+### Buenas prácticas adicionales (siguen aplicando)
+
+- Crea un usuario de base de datos distinto para la app, con solo los permisos que necesita (nunca uses el usuario administrador) — esto es un control en la base de datos, independiente de los permisos por cliente de la API.
+- Guarda `firebase-admin.json`, `.env`, `config/databases.yaml` y `config/clientes.yaml` fuera del control de versiones (ya están en `.gitignore`).
+- `bandit` y `pip-audit` corren en cada CI (ver sección 9) — revisa sus hallazgos antes de ignorarlos.
 
 ## 13. Pendientes / lo que deberías revisar según tu caso
 
 Las Fases 1 (pruebas de integración y calidad), 2 (contrato de consultas
-unificado) y 3 (paginación y rendimiento) del roadmap ya están
-implementadas: `testcontainers`, cobertura con `pytest-cov`, ruff/mypy/
-pre-commit, el objeto `Consulta`, el tope por defecto de `buscar()`, la
-paginación por cursor, el generador `iterar()`, la caché opcional con
-Redis, el benchmark de rendimiento y los índices recomendados. Lo que
-sigue abierto (Fase 4 en adelante):
+unificado), 3 (paginación y rendimiento) y 4 (seguridad) del roadmap ya
+están implementadas: `testcontainers`, cobertura con `pytest-cov`,
+ruff/mypy/pre-commit, el objeto `Consulta`, el tope por defecto de
+`buscar()`, la paginación por cursor, el generador `iterar()`, la caché
+opcional con Redis, el benchmark de rendimiento, los índices
+recomendados, autenticación por API key, permisos por cliente,
+validación de identificadores SQL, rate limiting, redacción de campos
+sensibles, auditoría de escrituras, y `bandit`/`pip-audit` en CI. Lo que
+sigue abierto (Fase 5 en adelante):
 
-- **Autenticación y permisos en la API HTTP**: `api/main.py` no tiene
-  autenticación (ni API key ni JWT), ni permisos por cliente, ni límite de
-  peticiones — eso es Fase 4 del roadmap.
-- **Validación de nombres de tabla/columna**: hoy el conector confía en
-  los nombres que le pasas; para exponerlo a terceros hay que validarlos
-  contra una lista permitida (Fase 4).
+- **JWT como alternativa a API key**: el roadmap pedía "API key o JWT"; se implementó API key (ver sección 12). JWT queda como extensión posible, acotada a `ControlAcceso.autenticar()`.
+- **Rate limiting distribuido**: el limitador actual es por proceso (ver sección 12); para un límite exacto con varios workers/réplicas, el contador tendría que vivir en Redis.
+- **Auditoría de lecturas**: hoy solo se audita escritura/eliminación (como pide el roadmap); auditar también `buscar()` sería mucho más ruido de log y no estaba en el criterio de éxito de la Fase 4.
 - **Operadores de escritura y consistencia**: `insertar_muchos()`,
   `actualizar_muchos()`, `upsert` y transacciones reales dentro de un
   mismo motor (Fase 5).
@@ -535,7 +641,8 @@ universal-db-connector/
 ├── api/
 │   └── main.py
 ├── config/
-│   └── databases.example.yaml
+│   ├── databases.example.yaml
+│   └── clientes.example.yaml     # API keys y permisos por cliente (Fase 4)
 ├── examples/
 │   ├── ejemplo_basico.py
 │   └── ejemplo_consulta.py       # ejemplo del contrato de Consulta (Fase 2)
@@ -548,6 +655,11 @@ universal-db-connector/
 │   ├── test_saga.py
 │   ├── test_paginacion.py        # tope por defecto, cursor e iterar contra SQLite (Fase 3)
 │   ├── test_cache.py             # caché de resultados y Redis falso (Fase 3)
+│   ├── test_auth.py              # API keys y permisos por cliente (Fase 4)
+│   ├── test_rate_limit.py        # límite de peticiones por cliente (Fase 4)
+│   ├── test_redaccion.py         # campos sensibles ocultos (Fase 4)
+│   ├── test_auditoria.py         # log de auditoría de escrituras (Fase 4)
+│   ├── test_seguridad_sql.py     # validación de identificadores SQL (Fase 4)
 │   └── integracion/              # requieren Docker (testcontainers)
 │       ├── conftest.py
 │       ├── test_sql_adapter_integracion.py
@@ -559,6 +671,10 @@ universal-db-connector/
     ├── base_adapter.py
     ├── consulta.py                # Consulta/Condicion/Orden/Operador (Fases 2 y 3)
     ├── cache.py                   # caché opcional con Redis (Fase 3)
+    ├── auth.py                    # API keys y permisos por cliente (Fase 4)
+    ├── rate_limit.py              # límite de peticiones por cliente (Fase 4)
+    ├── redaccion.py               # oculta campos sensibles (Fase 4)
+    ├── auditoria.py               # log de auditoría de escrituras (Fase 4)
     ├── config.py
     ├── factory.py
     ├── manager.py
@@ -567,7 +683,7 @@ universal-db-connector/
     ├── saga.py
     ├── logging_config.py
     └── adapters/
-        ├── sql_adapter.py
+        ├── sql_adapter.py          # + validación de identificadores (Fase 4)
         ├── mongo_adapter.py
         ├── firebase_adapter.py
         └── redis_adapter.py

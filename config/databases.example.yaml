@@ -15,6 +15,9 @@ bases_datos:
   usuarios:
     tipo: firebase
     credenciales: ${FIREBASE_CREDENCIALES_PATH}
+    # Fase 4: oculta estos campos en todo lo que buscar()/iterar() devuelven
+    # (y en el log de auditoría), sin cambiar lo que se guarda en la base.
+    campos_sensibles: [password, token_sesion]
 
   cache_sesiones:
     tipo: redis

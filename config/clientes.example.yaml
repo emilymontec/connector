@@ -1,0 +1,25 @@
+# Copia este archivo a config/clientes.yaml y ajústalo.
+# Las API keys reales van en .env (nunca en este YAML), igual que las
+# credenciales de las bases en config/databases.yaml.
+#
+# "tablas" acepta una lista de nombres o "*" (todas las tablas/colecciones
+# de esa base). "operaciones" es un subconjunto de:
+#   buscar, insertar, actualizar, eliminar
+
+clientes:
+  app_movil:
+    api_key: ${API_KEY_APP_MOVIL}
+    permisos:
+      ventas:
+        tablas: [pedidos]
+        operaciones: [buscar, insertar]
+
+  panel_admin:
+    api_key: ${API_KEY_PANEL_ADMIN}
+    permisos:
+      ventas:
+        tablas: "*"
+        operaciones: [buscar, insertar, actualizar, eliminar]
+      logs:
+        tablas: "*"
+        operaciones: [buscar]

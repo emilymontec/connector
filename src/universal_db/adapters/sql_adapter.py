@@ -15,8 +15,17 @@ consulta no pide `limite`, y soporta paginación por cursor (keyset):
 cuando la consulta trae `cursor`, se añade una condición
 `columna > valor` (o `<` si el orden es descendente) en lugar de un
 OFFSET, que es mucho más rápido en tablas grandes.
+
+Fase 4: los nombres de tabla y columna NO se pueden parametrizar como
+los valores normales (son identificadores SQL, no datos), así que si
+vienen de afuera sin validar (por ejemplo, de la URL o el body de la
+API HTTP: `POST /{base}/{coleccion}/buscar`) son una vía de inyección
+o de exploración de esquema. Antes de usarlos, se validan contra un
+patrón seguro (letras, dígitos y guion bajo, sin empezar por dígito) y
+se rechazan si no cumplen, con `ErrorDeSeguridad`.
 """
 
+import re
 from typing import Any
 
 from sqlalchemy import MetaData, Table, create_engine, delete, insert, select, text, update
@@ -24,7 +33,21 @@ from sqlalchemy.engine import Engine
 
 from ..base_adapter import AdaptadorBase
 from ..consulta import Consulta, FiltroCompatible, Operador
-from ..exceptions import ErrorDeConexion
+from ..exceptions import ErrorDeConexion, ErrorDeSeguridad
+
+# Identificador SQL seguro: letras, dígitos y '_', sin empezar por dígito.
+# No cubre nombres con comillas/acentos a propósito: son poco comunes y
+# ampliar el patrón ensancha la superficie de ataque sin necesidad real.
+_IDENTIFICADOR_VALIDO = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validar_identificador(nombre: str, que_es: str = "nombre") -> str:
+    if not isinstance(nombre, str) or not _IDENTIFICADOR_VALIDO.match(nombre):
+        raise ErrorDeSeguridad(
+            f"{que_es.capitalize()} inválido: {nombre!r}. Solo se permiten letras, "
+            f"dígitos y '_', sin empezar por un dígito."
+        )
+    return nombre
 
 
 class AdaptadorSQL(AdaptadorBase):
@@ -52,9 +75,25 @@ class AdaptadorSQL(AdaptadorBase):
         self.metadata = MetaData()
 
     def _tabla(self, nombre_tabla: str) -> Table:
+        _validar_identificador(nombre_tabla, "nombre de tabla")
         # autoload_with refleja la estructura real de la tabla desde la BD,
         # así no hay que declarar modelos a mano para cada tabla.
         return Table(nombre_tabla, self.metadata, autoload_with=self.motor)
+
+    @staticmethod
+    def _validar_columnas_de_consulta(consulta: Consulta) -> None:
+        for condicion in consulta.condiciones:
+            _validar_identificador(condicion.campo, "nombre de columna")
+        if consulta.ordenar_por:
+            _validar_identificador(consulta.ordenar_por.campo, "nombre de columna")
+        if consulta.proyeccion:
+            for campo in consulta.proyeccion:
+                _validar_identificador(campo, "nombre de columna")
+
+    @staticmethod
+    def _validar_columnas_de_datos(datos: dict[str, Any]) -> None:
+        for campo in datos:
+            _validar_identificador(campo, "nombre de columna")
 
     def _condicion_sql(self, tabla: Table, condicion):
         columna = tabla.c[condicion.campo]
@@ -89,6 +128,7 @@ class AdaptadorSQL(AdaptadorBase):
 
     def buscar(self, tabla_o_coleccion: str, filtro: FiltroCompatible = None) -> list[dict[str, Any]]:
         consulta = self._normalizar(filtro)
+        self._validar_columnas_de_consulta(consulta)
         tabla = self._tabla(tabla_o_coleccion)
 
         if consulta.proyeccion:
@@ -119,6 +159,7 @@ class AdaptadorSQL(AdaptadorBase):
             return [dict(fila) for fila in filas]
 
     def insertar(self, tabla_o_coleccion: str, datos: dict[str, Any]) -> Any:
+        self._validar_columnas_de_datos(datos)
         tabla = self._tabla(tabla_o_coleccion)
         with self.motor.begin() as conexion:  # begin() hace commit automático si no hay errores
             resultado = conexion.execute(insert(tabla).values(**datos))
@@ -128,6 +169,8 @@ class AdaptadorSQL(AdaptadorBase):
 
     def actualizar(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> int:
         consulta = self._normalizar(filtro)
+        self._validar_columnas_de_consulta(consulta)
+        self._validar_columnas_de_datos(datos)
         tabla = self._tabla(tabla_o_coleccion)
         sentencia = update(tabla).values(**datos)
         sentencia = self._aplicar_consulta(sentencia, tabla, consulta)
@@ -138,6 +181,7 @@ class AdaptadorSQL(AdaptadorBase):
 
     def eliminar(self, tabla_o_coleccion: str, filtro: FiltroCompatible) -> int:
         consulta = self._normalizar(filtro)
+        self._validar_columnas_de_consulta(consulta)
         tabla = self._tabla(tabla_o_coleccion)
         sentencia = delete(tabla)
         sentencia = self._aplicar_consulta(sentencia, tabla, consulta)

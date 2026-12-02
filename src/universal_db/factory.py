@@ -8,6 +8,15 @@ el adaptador en adapters/, y añadir una línea aquí.
 Desde la Fase 3, una base puede además declarar un bloque `cache` en el
 YAML (`url`, `ttl`, `prefijo`); en ese caso el adaptador se envuelve en
 `AdaptadorConCache` y las lecturas repetidas se sirven desde Redis.
+
+Desde la Fase 4, una base puede declarar `campos_sensibles` (lista de
+nombres de campo); en ese caso el adaptador se envuelve en
+`AdaptadorConRedaccion`, que oculta esos campos en todo lo que
+`buscar()`/`iterar()` devuelven. Si una base tiene `cache` Y
+`campos_sensibles` a la vez, se redacta DESPUÉS de cachear (se cachea el
+dato completo, y cada lectura —venga de caché o no— se redacta al
+salir), para no quedar sirviendo desde la caché un redactado de un
+redactado si se cambia la lista de campos sensibles más adelante.
 """
 
 from typing import Any
@@ -16,6 +25,7 @@ from .adapters import AdaptadorFirebase, AdaptadorMongo, AdaptadorRedis, Adaptad
 from .base_adapter import AdaptadorBase
 from .cache import PREFIJO_CACHE_POR_DEFECTO, TTL_POR_DEFECTO, AdaptadorConCache, CacheRedis
 from .exceptions import ErrorDeConfiguracion, TipoDeBaseNoSoportado
+from .redaccion import AdaptadorConRedaccion
 
 # Motores SQL que soporta AdaptadorSQL (todos usan la misma clase; solo
 # cambia el driver dentro de la URL de conexión, p. ej. postgresql+psycopg2://...)
@@ -30,6 +40,10 @@ class FabricaAdaptadores:
         cache_cfg = configuracion.get("cache")
         if cache_cfg:
             adaptador = FabricaAdaptadores._envolver_con_cache(nombre, adaptador, cache_cfg)
+
+        campos_sensibles = configuracion.get("campos_sensibles")
+        if campos_sensibles:
+            adaptador = AdaptadorConRedaccion(adaptador, campos_sensibles)
 
         return adaptador
 

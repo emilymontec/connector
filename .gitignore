@@ -1,5 +1,6 @@
 .env
 config/databases.yaml
+config/clientes.yaml
 credenciales/
 *.db
 .venv/
