@@ -10,20 +10,43 @@ soporta paginación por cursor (keyset) con `$gt`/`$lt` en vez de
 se traduce al `_id` real de Mongo (convirtiendo el valor a ObjectId
 cuando corresponde). `iterar()` usa el cursor nativo de pymongo
 (batch), así que no carga toda la colección en memoria.
+
+Fase 5:
+  - `upsert()` usa `update_one(..., upsert=True)` nativo de Mongo, que
+    SÍ es atómico por documento (a diferencia del "buscar, luego
+    decidir" genérico de `AdaptadorBase`): no hay ventana de carrera
+    entre comprobar si existe y decidir si crear o actualizar.
+  - `insertar_muchos()`/`actualizar_muchos()` intentan correr el lote
+    en una transacción de sesión multi-documento. Eso SOLO funciona si
+    el servidor es un replica set o un clúster con sharding — un
+    MongoDB standalone (el más común en desarrollo local) no soporta
+    transacciones multi-documento y lo rechaza. Si eso pasa, se detecta
+    el error específico y se repite el lote SIN transacción (ordenado,
+    se detiene en el primer fallo, pero lo insertado/actualizado ANTES
+    del fallo queda confirmado) — se deja constancia en el log para
+    que quede claro que, en ese caso, el lote NO fue atómico.
 """
 
+import logging
 import re
 from collections.abc import Iterator
 from typing import Any
 
 from bson import ObjectId
 from pymongo import ASCENDING, DESCENDING, MongoClient
-from pymongo.errors import PyMongoError
+from pymongo.errors import OperationFailure, PyMongoError
 
-from ..base_adapter import AdaptadorBase
-from ..consulta import Consulta, FiltroCompatible, Operador
-from ..exceptions import ErrorDeConexion
+from ..base_adapter import AdaptadorBase, ResultadoUpsert
+from ..consulta import Consulta, FiltroCompatible, Operador, normalizar_consulta
+from ..exceptions import ErrorDeConexion, ErrorDeConsulta
 from ..reintentos import con_reintentos
+
+logger = logging.getLogger("universal_db.mongo")
+
+
+def _es_error_de_transacciones_no_soportadas(error: OperationFailure) -> bool:
+    mensaje = str(error).lower()
+    return "replica set" in mensaje or "transaction numbers" in mensaje or "mongos" in mensaje
 
 
 class AdaptadorMongo(AdaptadorBase):
@@ -178,6 +201,74 @@ class AdaptadorMongo(AdaptadorBase):
         coleccion = self.base[tabla_o_coleccion]
         resultado = coleccion.delete_many(self._filtro_mongo(consulta))
         return resultado.deleted_count
+
+    def upsert(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> ResultadoUpsert:
+        """Atómico por documento: usa `update_one(..., upsert=True)` nativo de Mongo."""
+        consulta = normalizar_consulta(filtro)
+        for condicion in consulta.condiciones:
+            if condicion.operador is not Operador.IGUAL:
+                raise ErrorDeConsulta(
+                    "upsert() solo acepta condiciones de igualdad en 'filtro': son los "
+                    "valores que identifican el registro a crear si no existe. "
+                    f"Se recibió el operador '{condicion.operador.value}'."
+                )
+        coleccion = self.base[tabla_o_coleccion]
+        resultado = coleccion.update_one(self._filtro_mongo(consulta), {"$set": datos}, upsert=True)
+        if resultado.upserted_id is not None:
+            return ResultadoUpsert(operacion="insertar", id=str(resultado.upserted_id))
+        return ResultadoUpsert(operacion="actualizar", modificados=resultado.modified_count)
+
+    def insertar_muchos(self, tabla_o_coleccion: str, lista_de_datos: list[dict[str, Any]]) -> list[Any]:
+        coleccion = self.base[tabla_o_coleccion]
+        # Copia defensiva: insert_many también añade "_id" in-place a cada dict.
+        documentos = [dict(datos) for datos in lista_de_datos]
+        try:
+            with self.cliente.start_session() as sesion, sesion.start_transaction():
+                resultado = coleccion.insert_many(documentos, session=sesion)
+            return [str(id_) for id_ in resultado.inserted_ids]
+        except OperationFailure as error:
+            if not _es_error_de_transacciones_no_soportadas(error):
+                raise
+            logger.warning(
+                "MongoDB no soporta transacciones multi-documento aquí (no es un replica "
+                "set/clúster con sharding): insertar_muchos('%s') NO será atómico para "
+                "este lote. Detalle: %s",
+                tabla_o_coleccion,
+                error,
+            )
+            resultado = coleccion.insert_many(documentos)  # ordered=True por defecto: para en el 1er fallo
+            return [str(id_) for id_ in resultado.inserted_ids]
+
+    def actualizar_muchos(
+        self, tabla_o_coleccion: str, actualizaciones: list[tuple[FiltroCompatible, dict[str, Any]]]
+    ) -> int:
+        coleccion = self.base[tabla_o_coleccion]
+        try:
+            with self.cliente.start_session() as sesion, sesion.start_transaction():
+                total = 0
+                for filtro, datos in actualizaciones:
+                    consulta = self._normalizar(filtro)
+                    resultado = coleccion.update_many(
+                        self._filtro_mongo(consulta), {"$set": datos}, session=sesion
+                    )
+                    total += resultado.modified_count
+            return total
+        except OperationFailure as error:
+            if not _es_error_de_transacciones_no_soportadas(error):
+                raise
+            logger.warning(
+                "MongoDB no soporta transacciones multi-documento aquí (no es un replica "
+                "set/clúster con sharding): actualizar_muchos('%s') NO será atómico para "
+                "este lote. Detalle: %s",
+                tabla_o_coleccion,
+                error,
+            )
+            total = 0
+            for filtro, datos in actualizaciones:
+                consulta = self._normalizar(filtro)
+                resultado = coleccion.update_many(self._filtro_mongo(consulta), {"$set": datos})
+                total += resultado.modified_count
+            return total
 
     def probar_conexion(self) -> bool:
         try:

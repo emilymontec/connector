@@ -1,15 +1,21 @@
 from . import exceptions
-from .base_adapter import AdaptadorBase
+from .auditoria import registrar_escritura
+from .auth import Cliente, ControlAcceso, PermisoBase, cargar_clientes
+from .base_adapter import AdaptadorBase, ResultadoUpsert
 from .cache import AdaptadorConCache, CacheRedis
 from .consulta import Condicion, Consulta, Operador, Orden, normalizar_consulta, siguiente_cursor
 from .factory import FabricaAdaptadores
+from .idempotencia import AdaptadorConIdempotencia
 from .manager import GestorBases
+from .rate_limit import LimitadorPeticiones
+from .redaccion import AdaptadorConRedaccion
 from .saga import ErrorDeSaga, Paso, Saga
 
 __all__ = [
     "GestorBases",
     "FabricaAdaptadores",
     "AdaptadorBase",
+    "ResultadoUpsert",
     "Consulta",
     "Condicion",
     "Orden",
@@ -18,9 +24,17 @@ __all__ = [
     "siguiente_cursor",
     "CacheRedis",
     "AdaptadorConCache",
+    "AdaptadorConRedaccion",
+    "AdaptadorConIdempotencia",
     "Saga",
     "Paso",
     "ErrorDeSaga",
+    "Cliente",
+    "ControlAcceso",
+    "PermisoBase",
+    "cargar_clientes",
+    "LimitadorPeticiones",
+    "registrar_escritura",
     "exceptions",
 ]
 

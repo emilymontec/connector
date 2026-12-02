@@ -28,15 +28,46 @@ Desde la Fase 3:
     lo traduce a su motor en vez de usar un OFFSET.
   - `iterar()` recorre todos los resultados por lotes, sin cargarlos
     todos en memoria, apoyándose en `buscar()` + cursor.
+
+Desde la Fase 5:
+  - `insertar_muchos()`/`actualizar_muchos()` procesan varios registros
+    en un solo viaje (o el mínimo posible) a la base. Aquí se ofrece una
+    implementación GENÉRICA (secuencial, NO atómica) para que cualquier
+    adaptador funcione sin más; los adaptadores que pueden dar una
+    garantía real de "todo o nada" (SQL con una transacción, Mongo con
+    una sesión, Redis con un pipeline, Firestore con un batch) la
+    sobreescriben — ver el docstring de cada adaptador para lo que
+    garantiza realmente.
+  - `upsert()` (inserta si no existe, actualiza si ya existe) también
+    tiene una implementación genérica ("buscar, luego decidir"), que
+    documentadamente NO es segura ante upserts concurrentes para la
+    misma clave (hay una ventana entre el `buscar` y el
+    `insertar`/`actualizar`). Mongo la sobreescribe con su `upsert`
+    nativo, que sí es atómico por documento.
+  - `transaccion()` da una transacción real multi-operación DENTRO de
+    un mismo motor (hoy, solo SQL). Por defecto lanza
+    `ErrorDeTransaccionNoSoportada`: usa `Saga` (`saga.py`) para
+    coordinar escrituras que cruzan VARIAS bases, que es un problema
+    distinto (ver el docstring de `saga.py`).
 """
 
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
-from dataclasses import replace
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .consulta import Consulta, FiltroCompatible, Operador, normalizar_consulta
-from .exceptions import ErrorDeConsulta, OperadorNoSoportado
+from .exceptions import ErrorDeConsulta, ErrorDeTransaccionNoSoportada, OperadorNoSoportado
+
+
+@dataclass(frozen=True)
+class ResultadoUpsert:
+    """Lo que devuelve `upsert()`: qué pasó, y el dato relevante según el caso."""
+
+    operacion: str  # "insertar" o "actualizar"
+    id: Any = None  # solo si operacion == "insertar"
+    modificados: int = 0  # solo si operacion == "actualizar"
 
 
 class AdaptadorBase(ABC):
@@ -53,6 +84,10 @@ class AdaptadorBase(ABC):
 
     #: Si el motor sabe continuar a partir de un valor (`cursor`) sin usar OFFSET.
     SOPORTA_CURSOR: bool = True
+
+    #: Si `transaccion()` da una transacción real multi-operación (Fase 5).
+    #: Por defecto no (ver `transaccion()` más abajo); hoy solo `AdaptadorSQL` la soporta.
+    SOPORTA_TRANSACCION: bool = False
 
     #: Tope de registros que devuelve `buscar()` cuando la consulta no pide
     #: `limite` (se puede anular con `Consulta().todos()`).
@@ -172,6 +207,87 @@ class AdaptadorBase(ABC):
     @abstractmethod
     def eliminar(self, tabla_o_coleccion: str, filtro: FiltroCompatible) -> int:
         """Elimina los registros que cumplen el filtro. Devuelve cuántos se borraron."""
+
+    def insertar_muchos(self, tabla_o_coleccion: str, lista_de_datos: list[dict[str, Any]]) -> list[Any]:
+        """Inserta varios registros. Devuelve la lista de ids, en el mismo orden.
+
+        Implementación genérica: un `insertar()` por registro, SIN
+        garantía de atomicidad (un fallo a mitad de la lista deja los
+        anteriores ya insertados). Los adaptadores que sí pueden dar
+        "todo o nada" dentro de un motor (SQL, Redis, Firebase) lo
+        sobreescriben — ver su propio docstring para los detalles.
+        """
+        return [self.insertar(tabla_o_coleccion, datos) for datos in lista_de_datos]
+
+    def actualizar_muchos(
+        self, tabla_o_coleccion: str, actualizaciones: list[tuple[FiltroCompatible, dict[str, Any]]]
+    ) -> int:
+        """Aplica varias actualizaciones `(filtro, datos)`. Devuelve el total de registros modificados.
+
+        Útil cuando cada registro necesita un valor distinto (si todos
+        reciben el mismo cambio, un solo `actualizar()` con un filtro
+        que los cubra a todos ya es más simple y eficiente).
+
+        Implementación genérica: un `actualizar()` por par, SIN garantía
+        de atomicidad. Ver el docstring de cada adaptador para lo que
+        sobreescribe.
+        """
+        total = 0
+        for filtro, datos in actualizaciones:
+            total += self.actualizar(tabla_o_coleccion, filtro, datos)
+        return total
+
+    def upsert(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> ResultadoUpsert:
+        """Actualiza el/los registro(s) que cumplen `filtro`, o inserta uno nuevo si no hay ninguno.
+
+        `filtro` debe ser condiciones de IGUALDAD únicamente (un dict
+        simple, o una `Consulta` sin más operador que `igual`): son los
+        valores que identifican el registro a crear si no existe, así
+        que operadores como `mayor_que` no tienen un "valor" único que
+        copiar al registro nuevo. Si `filtro` trae otro operador, se
+        lanza `ErrorDeConsulta`.
+
+        Implementación genérica ("buscar, luego decidir"): NO es segura
+        ante upserts concurrentes para la misma clave — hay una ventana
+        de tiempo entre el `buscar()` y el `insertar()`/`actualizar()`
+        en la que otro proceso podría colarse. `AdaptadorMongo` la
+        sobreescribe con su `upsert` nativo (atómico por documento);
+        para los demás, si necesitas concurrencia segura, usa una
+        restricción UNIQUE en la base y maneja el error de violación
+        tú mismo, o usa `transaccion()` con tu propio bloqueo.
+        """
+        consulta = normalizar_consulta(filtro)
+        valores_filtro: dict[str, Any] = {}
+        for condicion in consulta.condiciones:
+            if condicion.operador is not Operador.IGUAL:
+                raise ErrorDeConsulta(
+                    "upsert() solo acepta condiciones de igualdad en 'filtro': son los "
+                    "valores que identifican el registro a crear si no existe. "
+                    f"Se recibió el operador '{condicion.operador.value}'."
+                )
+            valores_filtro[condicion.campo] = condicion.valor
+
+        coincide = self.buscar(
+            tabla_o_coleccion, Consulta(condiciones=list(consulta.condiciones)).paginar(limite=1)
+        )
+        if coincide:
+            modificados = self.actualizar(tabla_o_coleccion, filtro, datos)
+            return ResultadoUpsert(operacion="actualizar", modificados=modificados)
+
+        id_creado = self.insertar(tabla_o_coleccion, {**valores_filtro, **datos})
+        return ResultadoUpsert(operacion="insertar", id=id_creado)
+
+    @contextmanager
+    def transaccion(self):
+        """Transacción real multi-operación DENTRO de este motor (ver docstring del módulo).
+
+        Por defecto, no soportada. `AdaptadorSQL` la sobreescribe.
+        """
+        raise ErrorDeTransaccionNoSoportada(
+            f"{type(self).__name__} no ofrece transacciones reales multi-operación. "
+            f"Para cruzar varias bases, usa Saga (universal_db.saga)."
+        )
+        yield  # pragma: no cover - nunca se alcanza; existe para que el método sea un generador
 
     @abstractmethod
     def probar_conexion(self) -> bool:

@@ -27,6 +27,18 @@ Como Redis no tiene índice ni orden nativo, `iterar()` carga la
 colección una sola vez y va entregando los registros: sigue siendo
 apropiado solo para colecciones pequeñas (caché/sesiones), lo cual queda
 documentado a propósito.
+
+Fase 5: `insertar_muchos()` arma todos los `SET` en un pipeline
+(`MULTI`/`EXEC`) y los manda en una sola llamada al servidor: Redis
+aplica un pipeline transaccional como una sola unidad (nada de lo que
+hay en el pipeline queda visible a medias para otros clientes), y si
+algo falla ANTES de mandar el pipeline (por ejemplo, un dato que no se
+puede convertir a JSON), no se envía ningún comando, así que tampoco
+queda nada escrito. `actualizar_muchos()` SÍ usa la implementación
+genérica de `AdaptadorBase` (secuencial, no atómica): cada actualización
+de este adaptador es en realidad un `GET` + decidir + `SET` (porque el
+filtro se evalúa en cliente), y encadenar varias de esas en un solo
+pipeline perdería la lectura intermedia que cada una necesita.
 """
 
 import json
@@ -165,6 +177,22 @@ class AdaptadorRedis(AdaptadorBase):
         id_registro = str(uuid.uuid4())
         self.cliente.set(self._clave(tabla_o_coleccion, id_registro), json.dumps(datos))
         return id_registro
+
+    @con_reintentos((RedisError,), intentos=3)
+    def insertar_muchos(self, tabla_o_coleccion: str, lista_de_datos: list[dict[str, Any]]) -> list[Any]:
+        """Un solo pipeline (`MULTI`/`EXEC`): todo se manda y aplica como una unidad."""
+        ids = [str(uuid.uuid4()) for _ in lista_de_datos]
+        # Serializar ANTES de abrir el pipeline: si algo no es serializable,
+        # falla aquí y no se manda ningún comando al servidor.
+        pares = [
+            (self._clave(tabla_o_coleccion, id_registro), json.dumps(datos))
+            for id_registro, datos in zip(ids, lista_de_datos, strict=True)
+        ]
+        pipeline = self.cliente.pipeline(transaction=True)
+        for clave, valor_json in pares:
+            pipeline.set(clave, valor_json)
+        pipeline.execute()
+        return ids
 
     @con_reintentos((RedisError,), intentos=3)
     def actualizar(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> int:

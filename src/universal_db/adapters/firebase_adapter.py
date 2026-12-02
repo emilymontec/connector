@@ -18,6 +18,16 @@ es False): Firestore no permite comparar por un valor de campo
 arbitrario como arranque de forma sencilla; para recorrer grandes
 colecciones usa `iterar()`, que aprovecha el `stream()` perezoso de
 Firestore y no carga todo en memoria.
+
+Fase 5: `insertar_muchos()`/`actualizar_muchos()` usan un `batch()` de
+Firestore, que SÍ es atómico de verdad (todo o nada, aplicado por el
+propio servidor) — hasta un máximo de 500 operaciones por batch, límite
+que impone Firestore; si se pide más, se lanza `ErrorDeConsulta` antes
+de mandar nada, sugiriendo partir el lote. `upsert()` no tiene una
+versión nativa aquí (Firestore solo ofrece upsert-por-id con
+`.set(..., merge=True)`, y nuestro contrato busca por CUALQUIER campo
+de igualdad, no necesariamente el id), así que usa la implementación
+genérica de `AdaptadorBase` ("buscar, luego decidir").
 """
 
 from collections.abc import Iterator
@@ -28,7 +38,7 @@ from firebase_admin import credentials, firestore
 
 from ..base_adapter import AdaptadorBase
 from ..consulta import Consulta, FiltroCompatible, Operador
-from ..exceptions import ErrorDeConexion
+from ..exceptions import ErrorDeConexion, ErrorDeConsulta
 from ..reintentos import con_reintentos
 
 _OPERADORES_FIRESTORE = {
@@ -38,6 +48,9 @@ _OPERADORES_FIRESTORE = {
     Operador.MENOR_QUE: "<",
     Operador.EN_LISTA: "in",
 }
+
+# Límite que impone Firestore a un único batch atómico (no es configurable).
+_MAX_OPERACIONES_POR_LOTE = 500
 
 
 class AdaptadorFirebase(AdaptadorBase):
@@ -139,6 +152,49 @@ class AdaptadorFirebase(AdaptadorBase):
         for doc in coincidencias:
             self.cliente.collection(tabla_o_coleccion).document(doc["id"]).delete()
         return len(coincidencias)
+
+    def insertar_muchos(self, tabla_o_coleccion: str, lista_de_datos: list[dict[str, Any]]) -> list[Any]:
+        """Un solo `batch()` atómico: Firestore aplica todo o nada."""
+        if len(lista_de_datos) > _MAX_OPERACIONES_POR_LOTE:
+            raise ErrorDeConsulta(
+                f"Firestore permite como máximo {_MAX_OPERACIONES_POR_LOTE} operaciones por "
+                f"batch atómico; se pidieron {len(lista_de_datos)}. Divide el lote en partes más pequeñas."
+            )
+        coleccion = self.cliente.collection(tabla_o_coleccion)
+        lote = self.cliente.batch()
+        referencias = []
+        for datos in lista_de_datos:
+            referencia = coleccion.document()  # genera un id nuevo sin escribir todavía
+            lote.set(referencia, datos)
+            referencias.append(referencia)
+        lote.commit()
+        return [referencia.id for referencia in referencias]
+
+    def actualizar_muchos(
+        self, tabla_o_coleccion: str, actualizaciones: list[tuple[FiltroCompatible, dict[str, Any]]]
+    ) -> int:
+        """Un solo `batch()` atómico para todas las actualizaciones encontradas.
+
+        Nota: las lecturas (buscar a quién le toca cada actualización) se
+        hacen ANTES del batch y no forman parte de su atomicidad — solo
+        las escrituras se aplican todas o ninguna.
+        """
+        coleccion = self.cliente.collection(tabla_o_coleccion)
+        lote = self.cliente.batch()
+        total_operaciones = 0
+        for filtro, datos in actualizaciones:
+            coincidencias = self.buscar(tabla_o_coleccion, self._con_todos(self._normalizar(filtro)))
+            for doc in coincidencias:
+                if total_operaciones >= _MAX_OPERACIONES_POR_LOTE:
+                    raise ErrorDeConsulta(
+                        f"Este lote de actualizaciones coincide con más de "
+                        f"{_MAX_OPERACIONES_POR_LOTE} documentos (el máximo de un batch atómico "
+                        f"de Firestore). Divide el lote en partes más pequeñas."
+                    )
+                lote.update(coleccion.document(doc["id"]), datos)
+                total_operaciones += 1
+        lote.commit()
+        return total_operaciones
 
     def probar_conexion(self) -> bool:
         try:

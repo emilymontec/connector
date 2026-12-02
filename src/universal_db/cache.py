@@ -27,7 +27,7 @@ import logging
 from collections.abc import Iterator
 from typing import Any, Protocol
 
-from .base_adapter import AdaptadorBase
+from .base_adapter import AdaptadorBase, ResultadoUpsert
 from .consulta import Consulta, FiltroCompatible
 
 logger = logging.getLogger("universal_db.cache")
@@ -119,6 +119,7 @@ class AdaptadorConCache(AdaptadorBase):
         self.SOPORTA_PAGINACION = adaptador.SOPORTA_PAGINACION
         self.SOPORTA_PROYECCION = adaptador.SOPORTA_PROYECCION
         self.SOPORTA_CURSOR = adaptador.SOPORTA_CURSOR
+        self.SOPORTA_TRANSACCION = adaptador.SOPORTA_TRANSACCION
         self.LIMITE_POR_DEFECTO = adaptador.LIMITE_POR_DEFECTO
 
     @property
@@ -167,6 +168,34 @@ class AdaptadorConCache(AdaptadorBase):
         resultado = self._adaptador.eliminar(tabla_o_coleccion, filtro)
         self._cache.invalidar_tabla(tabla_o_coleccion)
         return resultado
+
+    def insertar_muchos(self, tabla_o_coleccion: str, lista_de_datos: list[dict[str, Any]]) -> list[Any]:
+        # Delega en el adaptador real (Fase 5): así SQL/Redis/Firebase
+        # conservan su atomicidad real; aquí solo se invalida la caché.
+        resultado = self._adaptador.insertar_muchos(tabla_o_coleccion, lista_de_datos)
+        self._cache.invalidar_tabla(tabla_o_coleccion)
+        return resultado
+
+    def actualizar_muchos(
+        self, tabla_o_coleccion: str, actualizaciones: list[tuple[FiltroCompatible, dict[str, Any]]]
+    ) -> int:
+        resultado = self._adaptador.actualizar_muchos(tabla_o_coleccion, actualizaciones)
+        self._cache.invalidar_tabla(tabla_o_coleccion)
+        return resultado
+
+    def upsert(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> ResultadoUpsert:
+        resultado = self._adaptador.upsert(tabla_o_coleccion, filtro, datos)
+        self._cache.invalidar_tabla(tabla_o_coleccion)
+        return resultado
+
+    def transaccion(self):
+        # Una transacción real puede incluir buscar/insertar/actualizar
+        # dentro del mismo `with`; invalidar la caché ANTES de saber si
+        # confirma o se deshace sería incorrecto, así que se delega tal
+        # cual en el adaptador real y NO se cachea ni se invalida nada
+        # aquí — quien use transaccion() está trabajando directo con el
+        # motor real, a propósito, fuera de la capa de caché.
+        return self._adaptador.transaccion()
 
     def probar_conexion(self) -> bool:
         return self._adaptador.probar_conexion()

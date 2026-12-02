@@ -12,14 +12,25 @@ Endpoints:
     POST   /{base}/{coleccion}                       → body: {"datos": {...}}         (insertar)
     PUT    /{base}/{coleccion}                        → body: {"filtro": {...}, "datos": {...}} (actualizar)
     DELETE /{base}/{coleccion}                        → body: {"filtro": {...}}        (eliminar)
+    POST   /{base}/{coleccion}/lote                   → body: {"lista_de_datos": [...]}           (insertar_muchos)
+    PUT    /{base}/{coleccion}/lote                   → body: {"actualizaciones": [[filtro, datos], ...]} (actualizar_muchos)
+    POST   /{base}/{coleccion}/upsert                 → body: {"filtro": {...}, "datos": {...}}   (upsert)
 
 Fase 4 (seguridad): todos los endpoints que tocan una base requieren el
 header `X-API-Key`, y cada cliente solo puede hacer lo que su entrada en
 `config/clientes.yaml` permite (qué bases, qué tablas, qué operaciones).
 Además hay un límite de peticiones por minuto por cliente, y las
 operaciones de escritura/eliminación quedan en el log de auditoría.
+
+Fase 5: cualquier endpoint de escritura acepta el header opcional
+`Idempotency-Key`. Si la base tiene un bloque `idempotencia` en su YAML
+(ver `factory.py`), un reintento con la MISMA clave devuelve el
+resultado de la primera vez sin repetir la operación; si la base no
+tiene idempotencia configurada, el header simplemente se ignora (no es
+un error pedirlo donde no está disponible).
 """
 
+import inspect
 import os
 import sys
 
@@ -82,6 +93,35 @@ class InsertarBody(BaseModel):
 class ActualizarBody(BaseModel):
     filtro: dict
     datos: dict
+
+
+class InsertarMuchosBody(BaseModel):
+    lista_de_datos: list[dict]
+
+
+class ActualizarMuchosBody(BaseModel):
+    # Cada entrada es [filtro, datos]; una lista de 2 elementos en vez de
+    # una tupla porque así es como llega un array JSON.
+    actualizaciones: list[list[dict]]
+
+
+class UpsertBody(BaseModel):
+    filtro: dict
+    datos: dict
+
+
+def _llamar_con_clave_opcional(funcion, *args, clave_idempotencia: str | None, **kwargs):
+    """Pasa `clave_idempotencia` solo si la base la soporta (tiene `idempotencia` configurada).
+
+    Comprueba la firma de `funcion` con `inspect` ANTES de llamarla, en
+    vez de intentar con el kwarg y recurrir a un `except TypeError` si
+    falla: si la operación tuviera un bug real que lanza TypeError por
+    otra razón, ese fallback la ejecutaría una segunda vez sin querer —
+    justo lo que la idempotencia existe para evitar.
+    """
+    if clave_idempotencia is not None and "clave_idempotencia" in inspect.signature(funcion).parameters:
+        return funcion(*args, **kwargs, clave_idempotencia=clave_idempotencia)
+    return funcion(*args, **kwargs)
 
 
 def _obtener_adaptador(base: str):
@@ -148,11 +188,19 @@ def buscar(base: str, coleccion: str, body: FiltroBody, cliente: Cliente = Depen
 
 
 @app.post("/{base}/{coleccion}")
-def insertar(base: str, coleccion: str, body: InsertarBody, cliente: Cliente = Depends(autenticar)):
+def insertar(
+    base: str,
+    coleccion: str,
+    body: InsertarBody,
+    cliente: Cliente = Depends(autenticar),
+    idempotency_key: str | None = Header(default=None),
+):
     _autorizar(cliente, base, coleccion, "insertar")
     adaptador = _obtener_adaptador(base)
     try:
-        id_creado = adaptador.insertar(coleccion, body.datos)
+        id_creado = _llamar_con_clave_opcional(
+            adaptador.insertar, coleccion, body.datos, clave_idempotencia=idempotency_key
+        )
     except ErrorConectorDB as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     registrar_escritura(
@@ -168,11 +216,19 @@ def insertar(base: str, coleccion: str, body: InsertarBody, cliente: Cliente = D
 
 
 @app.put("/{base}/{coleccion}")
-def actualizar(base: str, coleccion: str, body: ActualizarBody, cliente: Cliente = Depends(autenticar)):
+def actualizar(
+    base: str,
+    coleccion: str,
+    body: ActualizarBody,
+    cliente: Cliente = Depends(autenticar),
+    idempotency_key: str | None = Header(default=None),
+):
     _autorizar(cliente, base, coleccion, "actualizar")
     adaptador = _obtener_adaptador(base)
     try:
-        modificados = adaptador.actualizar(coleccion, body.filtro, body.datos)
+        modificados = _llamar_con_clave_opcional(
+            adaptador.actualizar, coleccion, body.filtro, body.datos, clave_idempotencia=idempotency_key
+        )
     except ErrorConectorDB as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     registrar_escritura(
@@ -189,11 +245,19 @@ def actualizar(base: str, coleccion: str, body: ActualizarBody, cliente: Cliente
 
 
 @app.delete("/{base}/{coleccion}")
-def eliminar(base: str, coleccion: str, body: FiltroBody, cliente: Cliente = Depends(autenticar)):
+def eliminar(
+    base: str,
+    coleccion: str,
+    body: FiltroBody,
+    cliente: Cliente = Depends(autenticar),
+    idempotency_key: str | None = Header(default=None),
+):
     _autorizar(cliente, base, coleccion, "eliminar")
     adaptador = _obtener_adaptador(base)
     try:
-        eliminados = adaptador.eliminar(coleccion, body.filtro)
+        eliminados = _llamar_con_clave_opcional(
+            adaptador.eliminar, coleccion, body.filtro, clave_idempotencia=idempotency_key
+        )
     except ErrorConectorDB as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     registrar_escritura(
@@ -206,3 +270,93 @@ def eliminar(base: str, coleccion: str, body: FiltroBody, cliente: Cliente = Dep
         campos_sensibles=_campos_sensibles_de(adaptador),
     )
     return {"eliminados": eliminados}
+
+
+@app.post("/{base}/{coleccion}/lote")
+def insertar_muchos(
+    base: str,
+    coleccion: str,
+    body: InsertarMuchosBody,
+    cliente: Cliente = Depends(autenticar),
+    idempotency_key: str | None = Header(default=None),
+):
+    _autorizar(cliente, base, coleccion, "insertar")
+    adaptador = _obtener_adaptador(base)
+    try:
+        ids = _llamar_con_clave_opcional(
+            adaptador.insertar_muchos, coleccion, body.lista_de_datos, clave_idempotencia=idempotency_key
+        )
+    except ErrorConectorDB as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    registrar_escritura(
+        cliente_id=cliente.id,
+        operacion="insertar_muchos",
+        base=base,
+        tabla=coleccion,
+        resultado={"ids": ids, "cantidad": len(ids)},
+        campos_sensibles=_campos_sensibles_de(adaptador),
+    )
+    return {"ids": ids}
+
+
+@app.put("/{base}/{coleccion}/lote")
+def actualizar_muchos(
+    base: str,
+    coleccion: str,
+    body: ActualizarMuchosBody,
+    cliente: Cliente = Depends(autenticar),
+    idempotency_key: str | None = Header(default=None),
+):
+    _autorizar(cliente, base, coleccion, "actualizar")
+    adaptador = _obtener_adaptador(base)
+    pares = [(par[0], par[1]) for par in body.actualizaciones]
+    try:
+        total = _llamar_con_clave_opcional(
+            adaptador.actualizar_muchos, coleccion, pares, clave_idempotencia=idempotency_key
+        )
+    except ErrorConectorDB as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    registrar_escritura(
+        cliente_id=cliente.id,
+        operacion="actualizar_muchos",
+        base=base,
+        tabla=coleccion,
+        resultado={"modificados": total},
+        campos_sensibles=_campos_sensibles_de(adaptador),
+    )
+    return {"modificados": total}
+
+
+@app.post("/{base}/{coleccion}/upsert")
+def upsert(
+    base: str,
+    coleccion: str,
+    body: UpsertBody,
+    cliente: Cliente = Depends(autenticar),
+    idempotency_key: str | None = Header(default=None),
+):
+    # upsert() puede terminar insertando O actualizando según si el
+    # registro ya existe, y eso no se sabe hasta ejecutarlo: se exigen
+    # AMBOS permisos para no dejar un hueco por el que un cliente con
+    # solo "actualizar" termine creando registros que no debería poder
+    # crear (o uno con solo "insertar" termine modificando existentes).
+    _autorizar(cliente, base, coleccion, "insertar")
+    _autorizar(cliente, base, coleccion, "actualizar")
+    adaptador = _obtener_adaptador(base)
+    try:
+        resultado = _llamar_con_clave_opcional(
+            adaptador.upsert, coleccion, body.filtro, body.datos, clave_idempotencia=idempotency_key
+        )
+    except ErrorConectorDB as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    registrar_escritura(
+        cliente_id=cliente.id,
+        operacion=f"upsert:{resultado.operacion}",
+        base=base,
+        tabla=coleccion,
+        filtro=body.filtro,
+        datos=body.datos,
+        resultado={"operacion": resultado.operacion, "id": resultado.id, "modificados": resultado.modificados},
+        campos_sensibles=_campos_sensibles_de(adaptador),
+    )
+    return {"operacion": resultado.operacion, "id": resultado.id, "modificados": resultado.modificados}

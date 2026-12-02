@@ -17,6 +17,8 @@ Ejemplo:
         nombre="crear_pedido",
         accion=lambda: gestor.obtener("ventas").insertar("pedidos", {"estado": "pendiente"}),
         compensacion=lambda id_pedido: gestor.obtener("ventas").eliminar("pedidos", {"id": id_pedido}),
+        reintentos=2,                 # reintenta esta acción hasta 2 veces más si falla
+        tiempo_max_segundos=5.0,      # incluyendo los reintentos
     ))
     saga.agregar(Paso(
         nombre="registrar_evento",
@@ -25,14 +27,39 @@ Ejemplo:
     ))
 
     resultados = saga.ejecutar()   # lanza ErrorDeSaga y deshace lo ya hecho si algo falla
+
+--------------------------------------------------------------------
+Transacción real (`gestor.transaccion(nombre)`) vs. Saga — ¿cuál usar?
+--------------------------------------------------------------------
+Una TRANSACCIÓN REAL (ver `AdaptadorSQL.transaccion()` / `base_adapter.py`)
+vive DENTRO de un solo motor: varias operaciones se agrupan en una sola
+transacción de la base de datos, con atomicidad real garantizada por el
+motor (si algo falla, el motor mismo hace rollback de TODO, no queda
+nada a medio escribir). Solo tiene sentido cuando todas las operaciones
+son en la MISMA base de datos.
+
+Una SAGA (esta clase) existe para el caso que una transacción real NO
+puede resolver: operaciones que cruzan VARIAS bases (por ejemplo, crear
+un pedido en Postgres y después un evento en Mongo). No hay forma de
+hacer un "rollback" real entre dos motores distintos, así que Saga
+simula el efecto con COMPENSACIÓN: si un paso falla, ejecuta en orden
+inverso una función de "deshacer" por cada paso que ya se había
+completado. No es atómico (hay una ventana de tiempo en la que el
+primer paso ya se aplicó y el segundo todavía no), pero evita que un
+fallo a mitad de camino deje datos huérfanos sin que nadie se entere.
+
+Regla simple: si todas las operaciones son en la misma base → usa
+`gestor.transaccion(nombre)` (o `insertar_muchos`/`actualizar_muchos`
+para lotes). Si cruzan bases distintas → usa `Saga`.
 """
 
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from .exceptions import ErrorConectorDB
+from .exceptions import ErrorConectorDB, ErrorDeSagaTiempoExcedido
 
 logger = logging.getLogger("universal_db.saga")
 
@@ -59,6 +86,19 @@ class Paso:
     # compensacion recibe el resultado que devolvió "accion" y deshace lo que haya que deshacer.
     # Si un paso no se puede/necesita deshacer (ej. una lectura), deja compensacion=None.
     compensacion: Callable[[Any], None] | None = None
+    # Cuántas veces reintentar "accion" si falla (0 = sin reintentos, se intenta una sola vez).
+    # Útil para errores transitorios (un corte de red momentáneo), no para errores de datos
+    # (esos van a seguir fallando igual en el reintento).
+    reintentos: int = 0
+    # Espera base entre reintentos, en segundos. Crece exponencialmente
+    # (espera_entre_reintentos * 2**intento), para no bombardear una base
+    # que ya está teniendo problemas.
+    espera_entre_reintentos: float = 1.0
+    # Tiempo máximo total para este paso, incluyendo TODOS los reintentos.
+    # None = sin límite (solo lo acotan los reintentos). Si se supera,
+    # el paso se da por fallido (ErrorDeSagaTiempoExcedido) y la saga
+    # empieza a deshacer lo ya completado, igual que con cualquier otro error.
+    tiempo_max_segundos: float | None = None
 
 
 class Saga:
@@ -70,13 +110,13 @@ class Saga:
         return self  # permite encadenar .agregar(...).agregar(...)
 
     def ejecutar(self) -> dict[str, Any]:
-        """Ejecuta los pasos en orden. Si uno falla, deshace los anteriores en orden inverso."""
+        """Ejecuta los pasos en orden. Si uno falla (tras sus reintentos), deshace los anteriores."""
         resultados: dict[str, Any] = {}
         completados: list[Paso] = []
 
         for paso in self._pasos:
             try:
-                resultados[paso.nombre] = paso.accion()
+                resultados[paso.nombre] = self._ejecutar_con_reintentos(paso)
                 completados.append(paso)
                 logger.info("Saga: paso '%s' completado", paso.nombre)
             except Exception as error:
@@ -85,6 +125,33 @@ class Saga:
                 raise ErrorDeSaga(paso.nombre, error, deshechos) from error
 
         return resultados
+
+    def _ejecutar_con_reintentos(self, paso: Paso) -> Any:
+        limite = time.monotonic() + paso.tiempo_max_segundos if paso.tiempo_max_segundos is not None else None
+
+        for intento in range(paso.reintentos + 1):
+            if limite is not None and time.monotonic() >= limite:
+                raise ErrorDeSagaTiempoExcedido(
+                    f"El paso '{paso.nombre}' excedió su tiempo máximo de "
+                    f"{paso.tiempo_max_segundos}s (en el intento {intento + 1})"
+                )
+            try:
+                return paso.accion()
+            except Exception as error:
+                if intento >= paso.reintentos:
+                    raise
+                espera = paso.espera_entre_reintentos * (2**intento)
+                logger.warning(
+                    "Saga: paso '%s' falló (intento %d/%d), reintentando en %.1fs: %s",
+                    paso.nombre,
+                    intento + 1,
+                    paso.reintentos + 1,
+                    espera,
+                    error,
+                )
+                time.sleep(espera)
+
+        raise AssertionError("inalcanzable: el bucle siempre retorna o lanza")  # pragma: no cover
 
     def _deshacer(self, completados: list[Paso], resultados: dict[str, Any]) -> list[str]:
         deshechos = []

@@ -361,14 +361,82 @@ maneja su propio pool de conexiones.
 Si quieres ajustar cuántos intentos hacer, edita el valor de
 `intentos` donde se usa `@con_reintentos(...)` en cada adaptador.
 
-## 7. Transacciones entre bases distintas (patrón Saga)
+## 7. Operadores de escritura y consistencia (Fase 5)
 
-Cuando una operación necesita tocar dos bases diferentes (por
-ejemplo, crear un pedido en Postgres y registrar un evento en Mongo),
-no existe una transacción real que las una. Para eso está
-`src/universal_db/saga.py`: un orquestador simple que ejecuta una
-serie de pasos y, si alguno falla, deshace en orden inverso los que
-ya se habían completado.
+### Lotes: `insertar_muchos()` / `actualizar_muchos()`
+
+Para no ir registro por registro cuando hay varios:
+
+```python
+ids = ventas.insertar_muchos("pedidos", [
+    {"cliente": "Ana", "total": 100},
+    {"cliente": "Beto", "total": 200},
+])
+total = ventas.actualizar_muchos("pedidos", [
+    ({"id": ids[0]}, {"estado": "pagado"}),
+    ({"id": ids[1]}, {"estado": "cancelado"}),
+])
+```
+
+**Lo que de verdad garantizan ("todo o nada") depende del motor** — esto
+importa para el criterio de éxito del roadmap ("un fallo a mitad de un
+lote no deja datos a medio escribir"):
+
+| Adaptador | `insertar_muchos()` | `actualizar_muchos()` |
+|---|---|---|
+| SQL | ✅ atómico real (una transacción) | ✅ atómico real (una transacción) |
+| Redis | ✅ atómico real (un pipeline `MULTI`/`EXEC`) | ⚠️ secuencial, NO atómico (cada actualización es un `GET`+decidir+`SET`) |
+| Firebase | ✅ atómico real (un `batch()`, máx. 500 operaciones) | ✅ atómico real (mismo `batch()`) |
+| MongoDB | ⚠️ atómico SOLO si el servidor es un replica set/clúster con sharding (necesario para transacciones multi-documento); si es standalone, cae a `insert_many`/`update_many` sin transacción y lo deja registrado en el log | (mismo caso) |
+
+Donde dice "⚠️", si el adaptador no puede dar la garantía completa, lo
+dice — ver el docstring de cada adaptador (`adapters/*.py`) para el
+detalle exacto.
+
+### `upsert()`: inserta si no existe, actualiza si ya existe
+
+```python
+resultado = ventas.upsert("clientes", {"correo": "ana@example.com"}, {"nombre": "Ana"})
+resultado.operacion       # "insertar" o "actualizar"
+resultado.id               # solo si operacion == "insertar"
+resultado.modificados       # solo si operacion == "actualizar"
+```
+
+`filtro` solo acepta condiciones de **igualdad** (son los valores que
+identifican el registro a crear si no existe; `mayor_que` u otro
+operador no tiene un "valor" único que copiar). `AdaptadorMongo` usa el
+`upsert` nativo de Mongo (`update_one(..., upsert=True)`), que es
+atómico por documento de verdad. Los demás usan "buscar, luego
+decidir" (en una sola transacción en el caso de SQL), que es
+suficiente para el uso normal pero **no** es seguro ante dos upserts
+concurrentes exactamente para la misma clave — para eso, una
+restricción `UNIQUE` en la base y manejar el error de violación es más
+confiable.
+
+### Transacciones reales vs. Saga: ¿cuál uso?
+
+- **Todas las operaciones son en la MISMA base** → `gestor.transaccion(nombre)` (hoy, solo soportado por SQL):
+
+  ```python
+  with gestor.transaccion("ventas") as tx:
+      tx.actualizar("cuentas", {"id": origen}, {"saldo": saldo_origen - monto})
+      tx.actualizar("cuentas", {"id": destino}, {"saldo": saldo_destino + monto})
+  # si cualquiera de las dos líneas falla, NINGUNA de las dos queda aplicada —
+  # es una transacción real de la base de datos, con rollback garantizado por el motor.
+  ```
+
+  En un adaptador que no la soporta (Mongo, Redis, Firebase — hoy
+  ninguno la implementa todavía), `transaccion()` lanza
+  `ErrorDeTransaccionNoSoportada` de inmediato, con un mensaje que
+  apunta a Saga.
+
+- **Las operaciones cruzan VARIAS bases** (por ejemplo, Postgres y
+  Mongo) → `Saga` (ver sección "Saga mejorada" más abajo). No hay
+  "rollback" real posible entre dos motores distintos, así que Saga
+  simula el efecto deshaciendo en orden inverso lo que ya se había
+  completado — no es atómico, pero evita datos huérfanos.
+
+### Saga mejorada: reintentos por paso y tiempo máximo
 
 ```python
 from universal_db.saga import Saga, Paso
@@ -378,6 +446,9 @@ saga.agregar(Paso(
     nombre="crear_pedido",
     accion=lambda: gestor.obtener("ventas").insertar("pedidos", {"estado": "pendiente"}),
     compensacion=lambda id_pedido: gestor.obtener("ventas").eliminar("pedidos", {"id": id_pedido}),
+    reintentos=2,              # reintenta esta acción hasta 2 veces más si falla
+    espera_entre_reintentos=1.0,  # segundos; crece exponencial: 1s, 2s, 4s...
+    tiempo_max_segundos=5.0,   # incluyendo TODOS los reintentos
 ))
 saga.agregar(Paso(
     nombre="registrar_evento",
@@ -388,8 +459,35 @@ saga.agregar(Paso(
 resultados = saga.ejecutar()  # si "registrar_evento" falla, se deshace "crear_pedido" automáticamente
 ```
 
-Si falla un paso, se lanza `ErrorDeSaga` con el nombre del paso que
-falló y la lista de pasos que sí se lograron deshacer.
+`reintentos`/`espera_entre_reintentos` son para errores TRANSITORIOS
+(un corte de red momentáneo) — un error de datos (una restricción
+violada) va a seguir fallando igual en cada reintento, así que no
+tiene sentido ponerle reintentos a esos pasos. Si se agotan los
+reintentos, o se supera `tiempo_max_segundos`, se lanza `ErrorDeSaga`
+con el nombre del paso que falló y la lista de pasos que sí se
+lograron deshacer — igual que antes de la Fase 5, solo que ahora un
+paso puede fallar varias veces antes de darse por vencido.
+
+### Idempotencia: que un reintento no duplique datos
+
+Si una base declara un bloque `idempotencia` en el YAML (ver sección 4,
+"Contrato de consulta unificado", o `config/databases.example.yaml`),
+`insertar`/`actualizar`/`eliminar`/`insertar_muchos`/`actualizar_muchos`/
+`upsert` aceptan un `clave_idempotencia=` opcional:
+
+```python
+ventas.insertar("pedidos", {"total": 100}, clave_idempotencia="pedido-abc-intento-1")
+# un reintento con la MISMA clave_idempotencia devuelve el mismo resultado,
+# sin crear un segundo pedido — útil cuando la escritura sí se aplicó pero
+# la respuesta se perdió en el camino y quien llama, sin saberlo, reintenta.
+```
+
+Es distinto del problema que resuelven los reintentos de
+`reintentos.py`/Saga: esos reintentan automáticamente ante un error de
+red (el intento nunca llegó a aplicarse, o no se sabe si llegó); la
+idempotencia protege el caso en que SÍ se aplicó pero la confirmación
+se perdió. En la API HTTP (sección 8), esto se activa con el header
+`Idempotency-Key` en cualquier endpoint de escritura.
 
 ## 8. Exponerlo como servicio HTTP (FastAPI)
 
@@ -413,9 +511,20 @@ Endpoints disponibles:
 | POST   | `/{base}/{coleccion}`               | Body: `{"datos": {...}}` (insertar)       | Sí |
 | PUT    | `/{base}/{coleccion}`               | Body: `{"filtro": {...}, "datos": {...}}` | Sí |
 | DELETE | `/{base}/{coleccion}`               | Body: `{"filtro": {...}}`                 | Sí |
+| POST   | `/{base}/{coleccion}/lote`          | Body: `{"lista_de_datos": [...]}` (insertar_muchos) | Sí |
+| PUT    | `/{base}/{coleccion}/lote`          | Body: `{"actualizaciones": [[filtro, datos], ...]}` (actualizar_muchos) | Sí |
+| POST   | `/{base}/{coleccion}/upsert`        | Body: `{"filtro": {...}, "datos": {...}}` (upsert; exige permiso de insertar Y actualizar) | Sí |
 
 Ejemplo: `POST /ventas/pedidos/buscar` con header `X-API-Key: <tu-api-key>` y
 body `{"filtro": {"estado": "pagado"}}`.
+
+**Idempotencia (Fase 5)**: cualquier endpoint de escritura (`POST`/`PUT`/
+`DELETE` salvo `/buscar`) acepta el header opcional `Idempotency-Key`.
+Si la base de destino tiene `idempotencia` configurada en su YAML, un
+reintento con la misma clave devuelve el resultado guardado de la
+primera vez en vez de repetir la escritura; si no la tiene configurada,
+el header simplemente se ignora (no es un error pedirlo donde no está
+disponible).
 
 ## 9. Integración continua (CI) y calidad de código
 
@@ -595,22 +704,27 @@ existe donde sí se ve la petición HTTP entrante.
 ## 13. Pendientes / lo que deberías revisar según tu caso
 
 Las Fases 1 (pruebas de integración y calidad), 2 (contrato de consultas
-unificado), 3 (paginación y rendimiento) y 4 (seguridad) del roadmap ya
-están implementadas: `testcontainers`, cobertura con `pytest-cov`,
-ruff/mypy/pre-commit, el objeto `Consulta`, el tope por defecto de
-`buscar()`, la paginación por cursor, el generador `iterar()`, la caché
-opcional con Redis, el benchmark de rendimiento, los índices
-recomendados, autenticación por API key, permisos por cliente,
-validación de identificadores SQL, rate limiting, redacción de campos
-sensibles, auditoría de escrituras, y `bandit`/`pip-audit` en CI. Lo que
-sigue abierto (Fase 5 en adelante):
+unificado), 3 (paginación y rendimiento), 4 (seguridad) y 5 (operadores
+de escritura y consistencia) del roadmap ya están implementadas:
+`testcontainers`, cobertura con `pytest-cov`, ruff/mypy/pre-commit, el
+objeto `Consulta`, el tope por defecto de `buscar()`, la paginación por
+cursor, el generador `iterar()`, la caché opcional con Redis, el
+benchmark de rendimiento, los índices recomendados, autenticación por
+API key, permisos por cliente, validación de identificadores SQL, rate
+limiting, redacción de campos sensibles, auditoría de escrituras,
+`bandit`/`pip-audit` en CI, `insertar_muchos()`/`actualizar_muchos()`
+(atómicos de verdad en SQL, Redis y Firebase; en Mongo solo si el
+servidor soporta transacciones multi-documento), `upsert()` (atómico
+nativo en Mongo), transacciones reales dentro de SQL
+(`gestor.transaccion()`), Saga con reintentos por paso y tiempo máximo,
+e idempotencia opcional en las operaciones de escritura. Lo que sigue
+abierto (Fase 6 en adelante):
 
 - **JWT como alternativa a API key**: el roadmap pedía "API key o JWT"; se implementó API key (ver sección 12). JWT queda como extensión posible, acotada a `ControlAcceso.autenticar()`.
 - **Rate limiting distribuido**: el limitador actual es por proceso (ver sección 12); para un límite exacto con varios workers/réplicas, el contador tendría que vivir en Redis.
 - **Auditoría de lecturas**: hoy solo se audita escritura/eliminación (como pide el roadmap); auditar también `buscar()` sería mucho más ruido de log y no estaba en el criterio de éxito de la Fase 4.
-- **Operadores de escritura y consistencia**: `insertar_muchos()`,
-  `actualizar_muchos()`, `upsert` y transacciones reales dentro de un
-  mismo motor (Fase 5).
+- **Transacciones reales en Mongo/Redis/Firebase**: `gestor.transaccion()` hoy solo funciona con SQL (ver sección 7); Mongo podría sumarse con sesiones si siempre corre como replica set, pero eso no se puede asumir por defecto.
+- **ON CONFLICT nativo para `upsert()` en SQL**: la versión actual es "buscar, luego decidir" dentro de una transacción (ver sección 7); una versión por dialecto (`INSERT ... ON CONFLICT` en Postgres/SQLite, `ON DUPLICATE KEY UPDATE` en MySQL) sería más segura ante concurrencia, pero exige que el filtro coincida con una restricción UNIQUE real de la tabla, así que se dejó fuera para no introducir ese acoplamiento implícito sin que quede claro en el código.
 - **Esquemas y validación de datos**: definir un esquema por tabla para
   rechazar datos inválidos antes de tocar la base (Fase 6).
 - **Observabilidad**: métricas Prometheus, trazas OpenTelemetry y
@@ -645,14 +759,15 @@ universal-db-connector/
 │   └── clientes.example.yaml     # API keys y permisos por cliente (Fase 4)
 ├── examples/
 │   ├── ejemplo_basico.py
-│   └── ejemplo_consulta.py       # ejemplo del contrato de Consulta (Fase 2)
+│   ├── ejemplo_consulta.py       # ejemplo del contrato de Consulta (Fase 2)
+│   └── ejemplo_lotes_y_transacciones.py  # lotes, upsert, transaccion(), Saga mejorada (Fase 5)
 ├── benchmarks/
 │   └── benchmark_paginacion.py   # tiempos y memoria: tope, cursor e iterar (Fase 3)
 ├── tests/
 │   ├── conftest.py
 │   ├── test_manager.py
 │   ├── test_factory.py
-│   ├── test_saga.py
+│   ├── test_saga.py              # + reintentos por paso y tiempo máximo (Fase 5)
 │   ├── test_paginacion.py        # tope por defecto, cursor e iterar contra SQLite (Fase 3)
 │   ├── test_cache.py             # caché de resultados y Redis falso (Fase 3)
 │   ├── test_auth.py              # API keys y permisos por cliente (Fase 4)
@@ -660,6 +775,8 @@ universal-db-connector/
 │   ├── test_redaccion.py         # campos sensibles ocultos (Fase 4)
 │   ├── test_auditoria.py         # log de auditoría de escrituras (Fase 4)
 │   ├── test_seguridad_sql.py     # validación de identificadores SQL (Fase 4)
+│   ├── test_lotes_y_transacciones.py  # insertar_muchos/actualizar_muchos/upsert/transaccion contra SQLite (Fase 5)
+│   ├── test_idempotencia.py      # AdaptadorConIdempotencia (Fase 5)
 │   └── integracion/              # requieren Docker (testcontainers)
 │       ├── conftest.py
 │       ├── test_sql_adapter_integracion.py
@@ -668,23 +785,24 @@ universal-db-connector/
 │       └── test_consulta_comparada.py
 └── src/universal_db/
     ├── __init__.py
-    ├── base_adapter.py
+    ├── base_adapter.py             # + insertar_muchos/actualizar_muchos/upsert/transaccion genéricos (Fase 5)
     ├── consulta.py                # Consulta/Condicion/Orden/Operador (Fases 2 y 3)
     ├── cache.py                   # caché opcional con Redis (Fase 3)
     ├── auth.py                    # API keys y permisos por cliente (Fase 4)
     ├── rate_limit.py              # límite de peticiones por cliente (Fase 4)
     ├── redaccion.py               # oculta campos sensibles (Fase 4)
     ├── auditoria.py               # log de auditoría de escrituras (Fase 4)
+    ├── idempotencia.py             # que un reintento no duplique datos (Fase 5)
     ├── config.py
     ├── factory.py
-    ├── manager.py
+    ├── manager.py                  # + transaccion() (Fase 5)
     ├── exceptions.py
     ├── reintentos.py
-    ├── saga.py
+    ├── saga.py                     # + reintentos por paso y tiempo máximo (Fase 5)
     ├── logging_config.py
     └── adapters/
-        ├── sql_adapter.py          # + validación de identificadores (Fase 4)
-        ├── mongo_adapter.py
-        ├── firebase_adapter.py
-        └── redis_adapter.py
+        ├── sql_adapter.py          # + validación de identificadores (Fase 4) + lotes/transaccion/upsert reales (Fase 5)
+        ├── mongo_adapter.py        # + upsert nativo, lotes con sesión de transacción (Fase 5)
+        ├── firebase_adapter.py     # + lotes atómicos con batch() (Fase 5)
+        └── redis_adapter.py        # + insertar_muchos atómico con pipeline (Fase 5)
 ```

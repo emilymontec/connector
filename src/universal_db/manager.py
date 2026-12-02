@@ -7,6 +7,7 @@ sin importar si por debajo hay SQL, Mongo o Firebase.
 """
 
 import logging
+from contextlib import contextmanager
 
 from .base_adapter import AdaptadorBase
 from .config import cargar_configuracion
@@ -44,6 +45,22 @@ class GestorBases:
                 f"Bases disponibles: {list(self._conexiones.keys())}"
             )
         return self._conexiones[nombre]
+
+    @contextmanager
+    def transaccion(self, nombre: str):
+        """Atajo para `gestor.obtener(nombre).transaccion()` (Fase 5).
+
+        Da una transacción real multi-operación DENTRO de la base
+        `nombre` (hoy, solo si es SQL — ver `AdaptadorBase.transaccion`
+        y el docstring de `saga.py` para la diferencia con `Saga`, que
+        es lo que corresponde si la operación cruza varias bases).
+
+            with gestor.transaccion("ventas") as tx:
+                tx.actualizar("cuentas", {"id": origen}, {"saldo": saldo_origen - monto})
+                tx.actualizar("cuentas", {"id": destino}, {"saldo": saldo_destino + monto})
+        """
+        with self.obtener(nombre).transaccion() as tx:
+            yield tx
 
     def probar_todas(self) -> dict[str, bool]:
         """Revisa el estado de cada conexión. Útil para un endpoint de healthcheck."""

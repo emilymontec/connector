@@ -17,6 +17,14 @@ nombres de campo); en ese caso el adaptador se envuelve en
 dato completo, y cada lectura —venga de caché o no— se redacta al
 salir), para no quedar sirviendo desde la caché un redactado de un
 redactado si se cambia la lista de campos sensibles más adelante.
+
+Desde la Fase 5, una base puede declarar un bloque `idempotencia` en el
+YAML (`url`, `ttl`, `prefijo`; mismos campos que `cache`, reutiliza
+`CacheRedis` como almacén). En ese caso el adaptador se envuelve, AL
+FINAL (por fuera de caché y redacción), en `AdaptadorConIdempotencia`:
+así una escritura retenida por una `clave_idempotencia` ya usada ni
+siquiera llega a tocar la caché ni la redacción de la segunda vez — se
+corta en el punto más externo posible.
 """
 
 from typing import Any
@@ -25,6 +33,7 @@ from .adapters import AdaptadorFirebase, AdaptadorMongo, AdaptadorRedis, Adaptad
 from .base_adapter import AdaptadorBase
 from .cache import PREFIJO_CACHE_POR_DEFECTO, TTL_POR_DEFECTO, AdaptadorConCache, CacheRedis
 from .exceptions import ErrorDeConfiguracion, TipoDeBaseNoSoportado
+from .idempotencia import AdaptadorConIdempotencia
 from .redaccion import AdaptadorConRedaccion
 
 # Motores SQL que soporta AdaptadorSQL (todos usan la misma clase; solo
@@ -45,6 +54,10 @@ class FabricaAdaptadores:
         if campos_sensibles:
             adaptador = AdaptadorConRedaccion(adaptador, campos_sensibles)
 
+        idempotencia_cfg = configuracion.get("idempotencia")
+        if idempotencia_cfg:
+            adaptador = FabricaAdaptadores._envolver_con_idempotencia(nombre, adaptador, idempotencia_cfg)
+
         return adaptador
 
     @staticmethod
@@ -60,6 +73,22 @@ class FabricaAdaptadores:
             prefijo=cache_cfg.get("prefijo", PREFIJO_CACHE_POR_DEFECTO),
         )
         return AdaptadorConCache(adaptador, cache)
+
+    @staticmethod
+    def _envolver_con_idempotencia(
+        nombre: str, adaptador: AdaptadorBase, idempotencia_cfg: dict[str, Any]
+    ) -> AdaptadorBase:
+        url = idempotencia_cfg.get("url")
+        if not url:
+            raise ErrorDeConfiguracion(
+                f"La base '{nombre}' tiene 'idempotencia' pero le falta 'url' (de Redis)"
+            )
+        almacen = CacheRedis(
+            url_conexion=url,
+            ttl_segundos=idempotencia_cfg.get("ttl", TTL_POR_DEFECTO),
+            prefijo=idempotencia_cfg.get("prefijo", "udb:idemp:"),
+        )
+        return AdaptadorConIdempotencia(adaptador, almacen)
 
     @staticmethod
     def _crear_base(nombre: str, configuracion: dict[str, Any]) -> AdaptadorBase:

@@ -23,17 +23,37 @@ API HTTP: `POST /{base}/{coleccion}/buscar`) son una vía de inyección
 o de exploración de esquema. Antes de usarlos, se validan contra un
 patrón seguro (letras, dígitos y guion bajo, sin empezar por dígito) y
 se rechazan si no cumplen, con `ErrorDeSeguridad`.
+
+Fase 5: `insertar_muchos()`/`actualizar_muchos()` corren TODO el lote en
+una sola transacción real (`motor.begin()` una vez, no una por
+operación): si algo falla a mitad de camino, SQLAlchemy hace rollback
+de todo — es el único adaptador del proyecto con esa garantía completa,
+porque es el único con transacciones ACID de verdad. `transaccion()`
+expone esa misma transacción para que el código de quien usa el
+conector agrupe varias llamadas (`buscar`/`insertar`/`actualizar`/
+`eliminar`) como una sola unidad atómica:
+
+    with adaptador.transaccion() as tx:
+        tx.actualizar("cuentas", {"id": origen}, {"saldo": saldo_origen - monto})
+        tx.actualizar("cuentas", {"id": destino}, {"saldo": saldo_destino + monto})
+    # si cualquiera de las dos líneas lanza, NINGUNA de las dos queda aplicada
+
+`upsert()` también corre dentro de una sola transacción (reduce, pero
+no elimina del todo, la ventana de carrera entre comprobar si existe y
+decidir si inserta o actualiza — ver el docstring de
+`AdaptadorBase.upsert`).
 """
 
 import re
+from contextlib import contextmanager
 from typing import Any
 
 from sqlalchemy import MetaData, Table, create_engine, delete, insert, select, text, update
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Connection, Engine
 
-from ..base_adapter import AdaptadorBase
-from ..consulta import Consulta, FiltroCompatible, Operador
-from ..exceptions import ErrorDeConexion, ErrorDeSeguridad
+from ..base_adapter import AdaptadorBase, ResultadoUpsert
+from ..consulta import Consulta, FiltroCompatible, Operador, normalizar_consulta
+from ..exceptions import ErrorDeConexion, ErrorDeConsulta, ErrorDeSeguridad
 
 # Identificador SQL seguro: letras, dígitos y '_', sin empezar por dígito.
 # No cubre nombres con comillas/acentos a propósito: son poco comunes y
@@ -62,6 +82,7 @@ class AdaptadorSQL(AdaptadorBase):
             Operador.CONTIENE,
         }
     )
+    SOPORTA_TRANSACCION = True
 
     def __init__(self, url_conexion: str, pool_size: int = 5, echo: bool = False):
         try:
@@ -126,7 +147,14 @@ class AdaptadorSQL(AdaptadorBase):
             return columna < consulta.cursor
         return columna > consulta.cursor
 
-    def buscar(self, tabla_o_coleccion: str, filtro: FiltroCompatible = None) -> list[dict[str, Any]]:
+    # --- Núcleo: cada operación recibe una conexión ya abierta --------------
+    # Así tanto los métodos públicos (que abren su propia conexión/transacción
+    # por llamada) como insertar_muchos/actualizar_muchos/upsert/transaccion()
+    # (que abren UNA sola para varias operaciones) comparten la misma lógica.
+
+    def _buscar_en(
+        self, conexion: Connection, tabla_o_coleccion: str, filtro: FiltroCompatible = None
+    ) -> list[dict[str, Any]]:
         consulta = self._normalizar(filtro)
         self._validar_columnas_de_consulta(consulta)
         tabla = self._tabla(tabla_o_coleccion)
@@ -154,41 +182,101 @@ class AdaptadorSQL(AdaptadorBase):
         if consulta.desde:
             sentencia = sentencia.offset(consulta.desde)
 
-        with self.motor.connect() as conexion:
-            filas = conexion.execute(sentencia).mappings().all()
-            return [dict(fila) for fila in filas]
+        filas = conexion.execute(sentencia).mappings().all()
+        return [dict(fila) for fila in filas]
 
-    def insertar(self, tabla_o_coleccion: str, datos: dict[str, Any]) -> Any:
+    def _insertar_en(self, conexion: Connection, tabla_o_coleccion: str, datos: dict[str, Any]) -> Any:
         self._validar_columnas_de_datos(datos)
         tabla = self._tabla(tabla_o_coleccion)
-        with self.motor.begin() as conexion:  # begin() hace commit automático si no hay errores
-            resultado = conexion.execute(insert(tabla).values(**datos))
-            # inserted_primary_key existe si la tabla tiene llave primaria autogenerada
-            claves = resultado.inserted_primary_key
-            return claves[0] if claves else None
+        resultado = conexion.execute(insert(tabla).values(**datos))
+        # inserted_primary_key existe si la tabla tiene llave primaria autogenerada
+        claves = resultado.inserted_primary_key
+        return claves[0] if claves else None
 
-    def actualizar(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> int:
+    def _actualizar_en(
+        self, conexion: Connection, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]
+    ) -> int:
         consulta = self._normalizar(filtro)
         self._validar_columnas_de_consulta(consulta)
         self._validar_columnas_de_datos(datos)
         tabla = self._tabla(tabla_o_coleccion)
         sentencia = update(tabla).values(**datos)
         sentencia = self._aplicar_consulta(sentencia, tabla, consulta)
+        return conexion.execute(sentencia).rowcount
 
-        with self.motor.begin() as conexion:
-            resultado = conexion.execute(sentencia)
-            return resultado.rowcount
-
-    def eliminar(self, tabla_o_coleccion: str, filtro: FiltroCompatible) -> int:
+    def _eliminar_en(self, conexion: Connection, tabla_o_coleccion: str, filtro: FiltroCompatible) -> int:
         consulta = self._normalizar(filtro)
         self._validar_columnas_de_consulta(consulta)
         tabla = self._tabla(tabla_o_coleccion)
         sentencia = delete(tabla)
         sentencia = self._aplicar_consulta(sentencia, tabla, consulta)
+        return conexion.execute(sentencia).rowcount
 
+    def _upsert_en(
+        self, conexion: Connection, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]
+    ) -> ResultadoUpsert:
+        consulta = normalizar_consulta(filtro)
+        valores_filtro: dict[str, Any] = {}
+        for condicion in consulta.condiciones:
+            if condicion.operador is not Operador.IGUAL:
+                raise ErrorDeConsulta(
+                    "upsert() solo acepta condiciones de igualdad en 'filtro': son los "
+                    "valores que identifican el registro a crear si no existe. "
+                    f"Se recibió el operador '{condicion.operador.value}'."
+                )
+            valores_filtro[condicion.campo] = condicion.valor
+
+        coincide = self._buscar_en(
+            conexion, tabla_o_coleccion, Consulta(condiciones=list(consulta.condiciones)).paginar(limite=1)
+        )
+        if coincide:
+            modificados = self._actualizar_en(conexion, tabla_o_coleccion, filtro, datos)
+            return ResultadoUpsert(operacion="actualizar", modificados=modificados)
+        id_creado = self._insertar_en(conexion, tabla_o_coleccion, {**valores_filtro, **datos})
+        return ResultadoUpsert(operacion="insertar", id=id_creado)
+
+    # --- API pública: cada llamada abre su propia conexión/transacción -------
+
+    def buscar(self, tabla_o_coleccion: str, filtro: FiltroCompatible = None) -> list[dict[str, Any]]:
+        with self.motor.connect() as conexion:
+            return self._buscar_en(conexion, tabla_o_coleccion, filtro)
+
+    def insertar(self, tabla_o_coleccion: str, datos: dict[str, Any]) -> Any:
+        with self.motor.begin() as conexion:  # begin() hace commit automático si no hay errores
+            return self._insertar_en(conexion, tabla_o_coleccion, datos)
+
+    def actualizar(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> int:
         with self.motor.begin() as conexion:
-            resultado = conexion.execute(sentencia)
-            return resultado.rowcount
+            return self._actualizar_en(conexion, tabla_o_coleccion, filtro, datos)
+
+    def eliminar(self, tabla_o_coleccion: str, filtro: FiltroCompatible) -> int:
+        with self.motor.begin() as conexion:
+            return self._eliminar_en(conexion, tabla_o_coleccion, filtro)
+
+    def upsert(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> ResultadoUpsert:
+        with self.motor.begin() as conexion:
+            return self._upsert_en(conexion, tabla_o_coleccion, filtro, datos)
+
+    def insertar_muchos(self, tabla_o_coleccion: str, lista_de_datos: list[dict[str, Any]]) -> list[Any]:
+        """Inserta todo el lote en UNA transacción: si algo falla, no queda nada insertado."""
+        with self.motor.begin() as conexion:
+            return [self._insertar_en(conexion, tabla_o_coleccion, datos) for datos in lista_de_datos]
+
+    def actualizar_muchos(
+        self, tabla_o_coleccion: str, actualizaciones: list[tuple[FiltroCompatible, dict[str, Any]]]
+    ) -> int:
+        """Aplica todo el lote en UNA transacción: si algo falla, ninguna actualización queda aplicada."""
+        with self.motor.begin() as conexion:
+            return sum(
+                self._actualizar_en(conexion, tabla_o_coleccion, filtro, datos)
+                for filtro, datos in actualizaciones
+            )
+
+    @contextmanager
+    def transaccion(self):
+        """Agrupa varias operaciones en una sola transacción real (ver docstring del módulo)."""
+        with self.motor.begin() as conexion:
+            yield _TransaccionSQL(self, conexion)
 
     def probar_conexion(self) -> bool:
         try:
@@ -200,3 +288,32 @@ class AdaptadorSQL(AdaptadorBase):
 
     def cerrar(self) -> None:
         self.motor.dispose()
+
+
+class _TransaccionSQL:
+    """Lo que `AdaptadorSQL.transaccion()` entrega dentro del `with`.
+
+    Misma API (buscar/insertar/actualizar/eliminar/upsert) que el
+    adaptador, pero todas las llamadas comparten la MISMA conexión y
+    transacción: se confirman juntas al salir del `with` sin errores, o
+    se deshacen juntas si algo lanza una excepción.
+    """
+
+    def __init__(self, adaptador: AdaptadorSQL, conexion: Connection):
+        self._adaptador = adaptador
+        self._conexion = conexion
+
+    def buscar(self, tabla_o_coleccion: str, filtro: FiltroCompatible = None) -> list[dict[str, Any]]:
+        return self._adaptador._buscar_en(self._conexion, tabla_o_coleccion, filtro)
+
+    def insertar(self, tabla_o_coleccion: str, datos: dict[str, Any]) -> Any:
+        return self._adaptador._insertar_en(self._conexion, tabla_o_coleccion, datos)
+
+    def actualizar(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> int:
+        return self._adaptador._actualizar_en(self._conexion, tabla_o_coleccion, filtro, datos)
+
+    def eliminar(self, tabla_o_coleccion: str, filtro: FiltroCompatible) -> int:
+        return self._adaptador._eliminar_en(self._conexion, tabla_o_coleccion, filtro)
+
+    def upsert(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> ResultadoUpsert:
+        return self._adaptador._upsert_en(self._conexion, tabla_o_coleccion, filtro, datos)

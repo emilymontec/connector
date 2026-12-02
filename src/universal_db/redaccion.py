@@ -22,7 +22,7 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
-from .base_adapter import AdaptadorBase
+from .base_adapter import AdaptadorBase, ResultadoUpsert
 from .consulta import FiltroCompatible
 
 MARCADOR_REDACTADO = "***"
@@ -58,6 +58,7 @@ class AdaptadorConRedaccion(AdaptadorBase):
         self.SOPORTA_PAGINACION = adaptador.SOPORTA_PAGINACION
         self.SOPORTA_PROYECCION = adaptador.SOPORTA_PROYECCION
         self.SOPORTA_CURSOR = adaptador.SOPORTA_CURSOR
+        self.SOPORTA_TRANSACCION = adaptador.SOPORTA_TRANSACCION
         self.LIMITE_POR_DEFECTO = adaptador.LIMITE_POR_DEFECTO
 
     @property
@@ -87,6 +88,22 @@ class AdaptadorConRedaccion(AdaptadorBase):
 
     def eliminar(self, tabla_o_coleccion: str, filtro: FiltroCompatible) -> int:
         return self._adaptador.eliminar(tabla_o_coleccion, filtro)
+
+    def insertar_muchos(self, tabla_o_coleccion: str, lista_de_datos: list[dict[str, Any]]) -> list[Any]:
+        # Pasa directo (Fase 5): la redacción es solo de lecturas, y esto
+        # preserva la atomicidad real que implemente el adaptador envuelto.
+        return self._adaptador.insertar_muchos(tabla_o_coleccion, lista_de_datos)
+
+    def actualizar_muchos(
+        self, tabla_o_coleccion: str, actualizaciones: list[tuple[FiltroCompatible, dict[str, Any]]]
+    ) -> int:
+        return self._adaptador.actualizar_muchos(tabla_o_coleccion, actualizaciones)
+
+    def upsert(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> ResultadoUpsert:
+        return self._adaptador.upsert(tabla_o_coleccion, filtro, datos)
+
+    def transaccion(self):
+        return self._adaptador.transaccion()
 
     def probar_conexion(self) -> bool:
         return self._adaptador.probar_conexion()

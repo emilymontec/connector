@@ -6,6 +6,15 @@ bases_datos:
     tipo: postgresql
     url: ${PG_VENTAS_URL}
     pool_size: 5
+    # Fase 5: un reintento con el mismo header Idempotency-Key (o el mismo
+    # clave_idempotencia= al llamar insertar/actualizar/eliminar/insertar_muchos/
+    # actualizar_muchos/upsert directamente) devuelve el resultado guardado
+    # de la primera vez en vez de repetir la escritura. Opcional: si no se
+    # declara este bloque, esas llamadas funcionan igual, solo que sin
+    # protección contra reintentos duplicados.
+    idempotencia:
+      url: ${REDIS_IDEMPOTENCIA_URL}
+      ttl: 86400   # 24h: tiempo que un cliente podría tardar en reintentar
 
   logs:
     tipo: mongodb

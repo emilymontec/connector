@@ -57,3 +57,18 @@ class ErrorDePermiso(ErrorConectorDB):
 
 class ErrorLimiteDePeticionesExcedido(ErrorConectorDB):
     """El cliente superó su límite de peticiones por minuto (rate limit)."""
+
+
+class ErrorDeTransaccionNoSoportada(ErrorConectorDB):
+    """Este adaptador no ofrece transacciones reales multi-operación.
+
+    Una "transacción real" (`gestor.transaccion(nombre)`) solo tiene
+    sentido dentro de UN motor que la soporte de verdad (hoy, SQL vía
+    SQLAlchemy). Para coordinar escrituras que cruzan VARIAS bases,
+    usa `Saga` (`saga.py`): no da atomicidad real, pero deshace en
+    orden inverso lo que ya se completó si un paso falla.
+    """
+
+
+class ErrorDeSagaTiempoExcedido(ErrorConectorDB):
+    """Un paso de la Saga superó su `tiempo_max_segundos` (incluyendo reintentos)."""

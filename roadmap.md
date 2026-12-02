@@ -74,12 +74,12 @@
  
 **Objetivo:** dar más control sobre operaciones que afectan varias filas o bases.
  
-- [ ] Agregar `insertar_muchos()` y `actualizar_muchos()` en lote, para reducir viajes a la base.
-- [ ] Agregar `upsert` (insertar o actualizar si ya existe).
-- [ ] Soportar transacciones reales dentro de un mismo adaptador SQL (`with gestor.transaccion("ventas"):`).
-- [ ] Mejorar el orquestador Saga con reintentos por paso y tiempo máximo de ejecución.
-- [ ] Agregar idempotencia en las operaciones de escritura para que un reintento no duplique datos.
-- [ ] Documentar claramente la diferencia entre "transacción real" (un solo motor) y "saga" (varios motores).
+- [x] Agregar `insertar_muchos()` y `actualizar_muchos()` en lote, para reducir viajes a la base.
+- [x] Agregar `upsert` (insertar o actualizar si ya existe).
+- [x] Soportar transacciones reales dentro de un mismo adaptador SQL (`with gestor.transaccion("ventas"):`).
+- [x] Mejorar el orquestador Saga con reintentos por paso y tiempo máximo de ejecución.
+- [x] Agregar idempotencia en las operaciones de escritura para que un reintento no duplique datos.
+- [x] Documentar claramente la diferencia entre "transacción real" (un solo motor) y "saga" (varios motores).
 **Criterio de éxito:** un fallo a mitad de un lote no deja datos a medio escribir dentro de un mismo motor.
  
 ---
