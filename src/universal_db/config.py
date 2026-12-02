@@ -9,6 +9,7 @@ se puede subir a Git.
 
 import os
 import re
+
 import yaml
 from dotenv import load_dotenv
 
@@ -20,6 +21,7 @@ PATRON_VARIABLE = re.compile(r"\$\{([A-Za-z0-9_]+)\}")
 def _resolver_variables(valor):
     """Reemplaza ${VAR} por el valor real tomado de las variables de entorno."""
     if isinstance(valor, str):
+
         def reemplazar(match):
             nombre = match.group(1)
             resuelto = os.environ.get(nombre)
@@ -28,6 +30,7 @@ def _resolver_variables(valor):
                     f"La variable de entorno '{nombre}' no está definida (revisa tu .env)"
                 )
             return resuelto
+
         return PATRON_VARIABLE.sub(reemplazar, valor)
 
     if isinstance(valor, dict):
@@ -46,7 +49,7 @@ def cargar_configuracion(ruta_yaml: str = "config/databases.yaml", ruta_env: str
     if not os.path.exists(ruta_yaml):
         raise ErrorDeConfiguracion(f"No se encontró el archivo de configuración: {ruta_yaml}")
 
-    with open(ruta_yaml, "r", encoding="utf-8") as archivo:
+    with open(ruta_yaml, encoding="utf-8") as archivo:
         contenido = yaml.safe_load(archivo) or {}
 
     bases = contenido.get("bases_datos", {})

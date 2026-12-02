@@ -7,12 +7,11 @@ sin importar si por debajo hay SQL, Mongo o Firebase.
 """
 
 import logging
-from typing import Any
 
 from .base_adapter import AdaptadorBase
 from .config import cargar_configuracion
-from .factory import FabricaAdaptadores
 from .exceptions import BaseDeDatosNoRegistrada
+from .factory import FabricaAdaptadores
 
 logger = logging.getLogger("universal_db")
 

@@ -20,10 +20,18 @@ posible), así que se declara explícitamente como no soportado y se
 lanza `OperadorNoSoportado` en vez de ejecutarlo "como se pueda".
 `ordenar_por`, `limite`/`desde` y `proyeccion` sí se aplican en
 cliente, después de filtrar.
+
+Fase 3: `buscar()` aplica el tope por defecto si no se pide `limite`, y
+soporta `cursor` (comparando el valor del campo de orden en cliente).
+Como Redis no tiene índice ni orden nativo, `iterar()` carga la
+colección una sola vez y va entregando los registros: sigue siendo
+apropiado solo para colecciones pequeñas (caché/sesiones), lo cual queda
+documentado a propósito.
 """
 
 import json
 import uuid
+from collections.abc import Iterator
 from typing import Any
 
 import redis
@@ -81,7 +89,9 @@ class AdaptadorRedis(AdaptadorBase):
                 if valor_registro not in condicion.valor:
                     return False
             else:
-                raise AssertionError(f"Operador sin traducción Redis: {condicion.operador}")  # pragma: no cover
+                raise AssertionError(
+                    f"Operador sin traducción Redis: {condicion.operador}"
+                )  # pragma: no cover
         return True
 
     @con_reintentos((RedisError,), intentos=3)
@@ -96,19 +106,35 @@ class AdaptadorRedis(AdaptadorBase):
             resultado.append(registro)
         return resultado
 
+    def _despues_del_cursor(self, registro: dict[str, Any], consulta: Consulta) -> bool:
+        """True si el registro va después del cursor, según el orden pedido."""
+        orden = consulta.ordenar_por
+        assert orden is not None  # garantizado por _validar_cursor
+        valor = registro.get(orden.campo)
+        if valor is None:
+            return False
+        if orden.direccion == "desc":
+            return valor < consulta.cursor
+        return valor > consulta.cursor
+
     def buscar(self, tabla_o_coleccion: str, filtro: FiltroCompatible = None) -> list[dict[str, Any]]:
         consulta = self._normalizar(filtro)
         registros = [r for r in self._traer_coleccion(tabla_o_coleccion) if self._cumple(r, consulta)]
 
+        if consulta.cursor is not None:
+            registros = [r for r in registros if self._despues_del_cursor(r, consulta)]
+
         if consulta.ordenar_por:
+            orden = consulta.ordenar_por
             registros.sort(
-                key=lambda r: r.get(consulta.ordenar_por.campo),
-                reverse=(consulta.ordenar_por.direccion == "desc"),
+                key=lambda r: r.get(orden.campo),
+                reverse=(orden.direccion == "desc"),
             )
 
-        if consulta.desde is not None or consulta.limite is not None:
-            inicio = consulta.desde or 0
-            fin = inicio + consulta.limite if consulta.limite is not None else None
+        inicio = consulta.desde or 0
+        limite = self._limite_efectivo(consulta)
+        if inicio or limite is not None:
+            fin = inicio + limite if limite is not None else None
             registros = registros[inicio:fin]
 
         if consulta.proyeccion:
@@ -116,6 +142,23 @@ class AdaptadorRedis(AdaptadorBase):
             registros = [{campo: valor for campo, valor in r.items() if campo in campos} for r in registros]
 
         return registros
+
+    def iterar(
+        self,
+        tabla_o_coleccion: str,
+        filtro: FiltroCompatible = None,
+        tamano_lote: int = 1000,
+        campo_cursor: str = "id",
+    ) -> Iterator[dict[str, Any]]:
+        """Carga la colección una vez y la entrega registro a registro.
+
+        Redis no ofrece un cursor del lado del servidor para este patrón
+        de "colección", así que no se puede evitar traerla a memoria; el
+        valor está en no materializar además la lista de resultados
+        filtrados de golpe. Para colecciones grandes, usa otro motor.
+        """
+        consulta = self._con_todos(self._normalizar(filtro))
+        yield from self.buscar(tabla_o_coleccion, consulta)
 
     @con_reintentos((RedisError,), intentos=3)
     def insertar(self, tabla_o_coleccion: str, datos: dict[str, Any]) -> Any:

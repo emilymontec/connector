@@ -1,9 +1,10 @@
-from .manager import GestorBases
-from .factory import FabricaAdaptadores
-from .base_adapter import AdaptadorBase
-from .consulta import Consulta, Condicion, Orden, Operador, normalizar_consulta
-from .saga import Saga, Paso, ErrorDeSaga
 from . import exceptions
+from .base_adapter import AdaptadorBase
+from .cache import AdaptadorConCache, CacheRedis
+from .consulta import Condicion, Consulta, Operador, Orden, normalizar_consulta, siguiente_cursor
+from .factory import FabricaAdaptadores
+from .manager import GestorBases
+from .saga import ErrorDeSaga, Paso, Saga
 
 __all__ = [
     "GestorBases",
@@ -14,6 +15,9 @@ __all__ = [
     "Orden",
     "Operador",
     "normalizar_consulta",
+    "siguiente_cursor",
+    "CacheRedis",
+    "AdaptadorConCache",
     "Saga",
     "Paso",
     "ErrorDeSaga",

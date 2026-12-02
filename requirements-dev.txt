@@ -11,4 +11,5 @@ pytest-cov==6.0.0
 # Calidad de código
 ruff==0.8.4
 mypy==1.13.0
+types-PyYAML==6.0.12.20240917  # stubs para mypy (config.py usa yaml)
 pre-commit==4.0.1

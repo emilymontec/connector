@@ -11,8 +11,16 @@ cursor; se documenta aquí a propósito). `proyeccion` usa `.select()`.
 un operador de subcadena nativo (solo prefijos con trucos de rango),
 así que en vez de simular algo poco fiable se declara explícitamente
 como no soportado.
+
+Fase 3: `buscar()` aplica el tope por defecto si no se pide `limite`.
+La paginación por cursor (keyset) NO está soportada (`SOPORTA_CURSOR`
+es False): Firestore no permite comparar por un valor de campo
+arbitrario como arranque de forma sencilla; para recorrer grandes
+colecciones usa `iterar()`, que aprovecha el `stream()` perezoso de
+Firestore y no carga todo en memoria.
 """
 
+from collections.abc import Iterator
 from typing import Any
 
 import firebase_admin
@@ -34,6 +42,8 @@ _OPERADORES_FIRESTORE = {
 
 class AdaptadorFirebase(AdaptadorBase):
     OPERADORES_SOPORTADOS = frozenset(_OPERADORES_FIRESTORE.keys())
+    # Firestore no ofrece keyset sobre un campo arbitrario de forma sencilla.
+    SOPORTA_CURSOR = False
 
     def __init__(self, ruta_credenciales: str, nombre_app: str = "conector_universal"):
         try:
@@ -67,8 +77,9 @@ class AdaptadorFirebase(AdaptadorBase):
 
         if consulta.desde:
             referencia = referencia.offset(consulta.desde)
-        if consulta.limite is not None:
-            referencia = referencia.limit(consulta.limite)
+        limite = self._limite_efectivo(consulta)
+        if limite is not None:
+            referencia = referencia.limit(limite)
 
         return referencia
 
@@ -85,18 +96,46 @@ class AdaptadorFirebase(AdaptadorBase):
         return resultado
 
     @con_reintentos((Exception,), intentos=3)
+    def iterar(
+        self,
+        tabla_o_coleccion: str,
+        filtro: FiltroCompatible = None,
+        tamano_lote: int = 1000,
+        campo_cursor: str = "id",
+    ) -> Iterator[dict[str, Any]]:
+        """Streaming perezoso: `stream()` de Firestore no carga todo en memoria.
+
+        Firestore no soporta keyset, así que `iterar()` se apoya en el
+        `stream()` nativo (el SDK pide los documentos por bloques) para
+        recorrer colecciones grandes sin materializarlas.
+        """
+        consulta = self._normalizar(filtro)
+        referencia = self.cliente.collection(tabla_o_coleccion)
+        for condicion in consulta.condiciones:
+            operador = _OPERADORES_FIRESTORE[condicion.operador]
+            referencia = referencia.where(condicion.campo, operador, condicion.valor)
+        if consulta.proyeccion:
+            referencia = referencia.select(consulta.proyeccion)
+
+        for doc in referencia.stream():
+            dato = doc.to_dict()
+            dato["id"] = doc.id
+            yield dato
+
+    @con_reintentos((Exception,), intentos=3)
     def insertar(self, tabla_o_coleccion: str, datos: dict[str, Any]) -> Any:
         _, referencia = self.cliente.collection(tabla_o_coleccion).add(datos)
         return referencia.id
 
     def actualizar(self, tabla_o_coleccion: str, filtro: FiltroCompatible, datos: dict[str, Any]) -> int:
-        coincidencias = self.buscar(tabla_o_coleccion, filtro)
+        # Se buscan TODOS los coincidentes (sin el tope por defecto de buscar()).
+        coincidencias = self.buscar(tabla_o_coleccion, self._con_todos(self._normalizar(filtro)))
         for doc in coincidencias:
             self.cliente.collection(tabla_o_coleccion).document(doc["id"]).update(datos)
         return len(coincidencias)
 
     def eliminar(self, tabla_o_coleccion: str, filtro: FiltroCompatible) -> int:
-        coincidencias = self.buscar(tabla_o_coleccion, filtro)
+        coincidencias = self.buscar(tabla_o_coleccion, self._con_todos(self._normalizar(filtro)))
         for doc in coincidencias:
             self.cliente.collection(tabla_o_coleccion).document(doc["id"]).delete()
         return len(coincidencias)

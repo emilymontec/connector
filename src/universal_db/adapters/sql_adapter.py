@@ -9,13 +9,18 @@ cambia entre motores es la URL de conexión.
 Soporta el contrato de Consulta completo (Fase 2): todos los
 operadores, `ordenar_por`, paginación `limite`/`desde` (con OFFSET) y
 `proyeccion` de columnas.
+
+Fase 3: `buscar()` aplica un tope por defecto (LIMITE_POR_DEFECTO) si la
+consulta no pide `limite`, y soporta paginación por cursor (keyset):
+cuando la consulta trae `cursor`, se añade una condición
+`columna > valor` (o `<` si el orden es descendente) en lugar de un
+OFFSET, que es mucho más rápido en tablas grandes.
 """
 
 from typing import Any
 
-from sqlalchemy import Table, MetaData, create_engine, select, insert, update, delete, text
+from sqlalchemy import MetaData, Table, create_engine, delete, insert, select, text, update
 from sqlalchemy.engine import Engine
-from sqlalchemy.exc import SQLAlchemyError
 
 from ..base_adapter import AdaptadorBase
 from ..consulta import Consulta, FiltroCompatible, Operador
@@ -73,6 +78,15 @@ class AdaptadorSQL(AdaptadorBase):
             sentencia = sentencia.where(self._condicion_sql(tabla, condicion))
         return sentencia
 
+    def _condicion_cursor(self, tabla: Table, consulta: Consulta):
+        """Condición keyset: arranca después del valor del cursor (sin OFFSET)."""
+        orden = consulta.ordenar_por
+        assert orden is not None  # garantizado por _validar_cursor
+        columna = tabla.c[orden.campo]
+        if orden.direccion == "desc":
+            return columna < consulta.cursor
+        return columna > consulta.cursor
+
     def buscar(self, tabla_o_coleccion: str, filtro: FiltroCompatible = None) -> list[dict[str, Any]]:
         consulta = self._normalizar(filtro)
         tabla = self._tabla(tabla_o_coleccion)
@@ -85,15 +99,19 @@ class AdaptadorSQL(AdaptadorBase):
 
         sentencia = self._aplicar_consulta(sentencia, tabla, consulta)
 
+        if consulta.cursor is not None:
+            sentencia = sentencia.where(self._condicion_cursor(tabla, consulta))
+
         if consulta.ordenar_por:
             columna_orden = tabla.c[consulta.ordenar_por.campo]
             sentencia = sentencia.order_by(
                 columna_orden.desc() if consulta.ordenar_por.direccion == "desc" else columna_orden.asc()
             )
 
-        if consulta.limite is not None:
-            sentencia = sentencia.limit(consulta.limite)
-        if consulta.desde is not None:
+        limite = self._limite_efectivo(consulta)
+        if limite is not None:
+            sentencia = sentencia.limit(limite)
+        if consulta.desde:
             sentencia = sentencia.offset(consulta.desde)
 
         with self.motor.connect() as conexion:

@@ -28,8 +28,9 @@ Ejemplo:
 """
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any
 
 from .exceptions import ErrorConectorDB
 
@@ -57,7 +58,7 @@ class Paso:
     accion: Callable[..., Any]
     # compensacion recibe el resultado que devolvió "accion" y deshace lo que haya que deshacer.
     # Si un paso no se puede/necesita deshacer (ej. una lectura), deja compensacion=None.
-    compensacion: Optional[Callable[[Any], None]] = None
+    compensacion: Callable[[Any], None] | None = None
 
 
 class Saga:
@@ -98,7 +99,5 @@ class Saga:
                 # Si la compensación también falla, se registra pero se sigue
                 # deshaciendo el resto: un fallo de limpieza no debe detener
                 # la limpieza de los demás pasos.
-                logger.error(
-                    "Saga: no se pudo deshacer el paso '%s': %s", paso.nombre, error_compensacion
-                )
+                logger.error("Saga: no se pudo deshacer el paso '%s': %s", paso.nombre, error_compensacion)
         return deshechos

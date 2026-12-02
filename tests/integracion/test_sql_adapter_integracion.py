@@ -92,9 +92,7 @@ def test_orden_paginacion_y_proyeccion(adaptador):
 
 
 def test_error_credenciales_incorrectas(postgres_url):
-    url = sqlalchemy.engine.make_url(postgres_url).set(
-        username="usuario_falso", password="clave_falsa"
-    )
+    url = sqlalchemy.engine.make_url(postgres_url).set(username="usuario_falso", password="clave_falsa")
     with pytest.raises(ErrorDeConexion):
         AdaptadorSQL(url_conexion=url)
 

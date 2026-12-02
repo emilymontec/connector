@@ -186,6 +186,131 @@ tendría que hacer trayendo todo a memoria; Firestore no tiene operador
 de subcadena nativo), así que en vez de simularlo mal se rechaza con
 un error explícito.
 
+### Paginación: tope por defecto y cursor (Fase 3)
+
+`buscar()` no trae la tabla entera "por accidente": si no pides `limite`,
+devuelve como máximo **100** registros (`LIMITE_POR_DEFECTO` en
+`AdaptadorBase`). Si de verdad quieres todo, dilo a propósito con
+`.todos()`:
+
+```python
+adaptador.buscar("pedidos")                                            # máximo 100
+adaptador.buscar("pedidos", Consulta().todos())                        # todos (con cuidado)
+adaptador.buscar("pedidos", Consulta().paginar(limite=50, desde=100))  # OFFSET clásico
+```
+
+En tablas grandes el `OFFSET` (y el `.skip()` de Mongo) se vuelven
+lentos, porque la base tiene que leer y descartar todas las filas
+anteriores. Para eso está la **paginación por cursor** (keyset): en vez
+de "salta N filas", dices "continúa justo después de este valor del
+campo de orden". Es O(1) en vez de O(N):
+
+```python
+from universal_db.consulta import Consulta, siguiente_cursor
+
+consulta = Consulta().ordenar("id", "asc").paginar(limite=100)
+pagina = adaptador.buscar("pedidos", consulta)
+
+cursor = siguiente_cursor(consulta, pagina)          # id del último de la página
+siguiente = adaptador.buscar(
+    "pedidos",
+    Consulta().ordenar("id", "asc").paginar(limite=100).desde_cursor(cursor),
+)
+```
+
+Reglas del cursor: necesita un `ordenar(...)` (no puedes "continuar
+desde un valor" sin un orden estable) y no se combina con `desde` en la
+misma consulta. Si te equivocas, se lanza `ErrorDeConsulta` con un
+mensaje claro en vez de devolver resultados incorrectos en silencio.
+Firebase no soporta cursor (`SOPORTA_CURSOR = False`); para recorrer
+colecciones grandes ahí, usa `iterar()`.
+
+### Recorrer grandes volúmenes con `iterar()`
+
+`iterar()` devuelve un **generador** que recorre todos los resultados por
+lotes, sin cargarlos todos en memoria. Es la forma recomendada de
+procesar tablas/colecciones grandes (ETL, exportaciones, migraciones):
+
+```python
+for pedido in adaptador.iterar("pedidos", Consulta().igual("estado", "pagado"), tamano_lote=1000):
+    procesar(pedido)   # se traen 1000 a la vez, no todos
+```
+
+Por debajo, cada adaptador usa lo mejor de su motor: cursor keyset (SQL,
+Mongo), `stream()` nativo de Firestore, o carga única documentada en
+Redis (que no tiene cursores para este patrón "colección"). Nota honesta:
+en Redis y Firestore `iterar()` trae la colección una sola vez; para
+volúmenes enormes, usa un motor con cursor.
+
+### Caché opcional con Redis
+
+Si una consulta se repite mucho (dashboards, catálogos, endpoints
+calientes), puedes activar una caché con TTL configurable **por base**
+desde el YAML. Es totalmente opcional: si no la configuras, nada cambia.
+
+```yaml
+bases_datos:
+  ventas:
+    tipo: postgresql
+    url: ${PG_VENTAS_URL}
+    cache:
+      url: redis://localhost:6379/0
+      ttl: 60                  # segundos que vive cada entrada (por defecto 60)
+      prefijo: "udb:cache:"    # opcional
+```
+
+Con eso, `buscar()` se sirve desde Redis cuando la misma consulta se
+repite dentro del TTL, y cualquier escritura (`insertar`/`actualizar`/
+`eliminar`) **invalida** la caché de esa tabla para no devolver datos
+obsoletos. Internamente es un envoltorio transparente
+(`AdaptadorConCache`) que hereda las capacidades del adaptador real, así
+que puedes seguir usando `gestor.obtener("ventas")` igual que antes.
+
+Nota honesta: los valores se guardan como JSON, así que al leerlos
+vuelven como tipos JSON (una fecha se recupera como texto). Para
+respuestas de API y catálogos es de sobra; si necesitas tipos exactos, no
+caches esa consulta.
+
+### Rendimiento medido (benchmark) e índices recomendados
+
+`benchmarks/benchmark_paginacion.py` mide tiempos y memoria contra
+SQLite real (el único motor que se puede medir sin levantar un servidor).
+Resultado en una máquina de desarrollo con **1.000.000 de filas**:
+
+| Operación                                |     Filas |  Tiempo | Memoria pico |
+|------------------------------------------|----------:|--------:|-------------:|
+| `buscar()` sin límite (tope por defecto) |       100 | 0.032 s |     0.21 MiB |
+| `buscar()` con `limite=100`              |       100 | 0.002 s |     0.04 MiB |
+| `OFFSET` profundo (`desde=999800`)       |       100 | 0.035 s |     0.05 MiB |
+| Cursor profundo (`desde_cursor`)         |       100 | 0.005 s |     0.06 MiB |
+| `iterar()` todas las filas (lote 1000)   | 1 000 000 |  31.5 s |     0.84 MiB |
+
+La clave: con 200 000 filas `iterar()` sobre todas ellas consume
+**0.83 MiB**, y con 1 000 000 sigue en **0.84 MiB**. La memoria de
+`iterar()` **no crece con el volumen**: queda acotada por el tamaño de
+lote. Ese es el criterio de éxito de la Fase 3 (que 1 millón de registros
+no cueste más memoria que consultar 100): frente a traerlos de golpe con
+`.todos()`, el ahorro es de órdenes de magnitud, y el cursor profundo es
+claramente más barato que el OFFSET profundo.
+
+**Índices recomendados** (documentado, no automático: el conector no crea
+índices por ti):
+
+- **SQL**: crea índices en las columnas por las que **filtras y
+  ordenas**, empezando por el campo de orden del cursor. Para keyset, lo
+  ideal es un índice **compuesto** en el orden `(columna_filtro,
+  columna_orden)`:
+  ```sql
+  CREATE INDEX idx_pedidos_estado_id ON pedidos (estado, id);
+  ```
+- **Mongo**: el equivalente es un índice compuesto, en el mismo orden:
+  ```javascript
+  db.pedidos.createIndex({ estado: 1, _id: 1 })
+  ```
+- **Regla general**: el índice debe cubrir primero las condiciones de
+  igualdad y después el campo de orden. `contiene`/`$regex` no aprovechan
+  índices normales (necesitarían búsqueda de texto completo).
+
 ## 5. Despliegue
 
 ### Opción A: Docker Compose (recomendada para probar todo junto)
@@ -308,9 +433,19 @@ pytest tests --ignore=tests/integracion --cov=src/universal_db --cov-report=term
 pytest tests/integracion -m integracion -v
 
 # Lint y tipos:
-ruff check src tests
+ruff check src tests benchmarks
+ruff format --check src tests benchmarks
 mypy src/universal_db
 ```
+
+> Nota sobre la cobertura: el umbral del 80% (`fail_under` en
+> `pyproject.toml`) solo se alcanza cuando corren **también** las pruebas
+> de integración, porque son ellas las que ejercitan los adaptadores (SQL,
+> Mongo, Redis) contra bases reales. Una corrida "rápida, sin Docker" da un
+> número bastante más bajo (los adaptadores quedan en gran parte sin
+> ejecutar) y `pytest-cov` la marca como insuficiente: es esperado. Firebase
+> todavía no tiene prueba de integración, así que su adaptador queda sin
+> cubrir (pendiente).
 
 ### pre-commit
 
@@ -353,17 +488,34 @@ etc.) vengan del gestor de secretos en vez de un archivo `.env` local.
 
 ## 13. Pendientes / lo que deberías revisar según tu caso
 
-Fases 1 (pruebas de integración y calidad) y 2 (contrato de consultas
-unificado) del roadmap ya están implementadas: `testcontainers`, CI
-con jobs separados, cobertura mínima 80%, ruff/mypy/pre-commit, y el
-objeto `Consulta` con operadores/orden/paginación/proyección en los 4
-adaptadores. Lo que sigue abierto (Fase 3 en adelante):
+Las Fases 1 (pruebas de integración y calidad), 2 (contrato de consultas
+unificado) y 3 (paginación y rendimiento) del roadmap ya están
+implementadas: `testcontainers`, cobertura con `pytest-cov`, ruff/mypy/
+pre-commit, el objeto `Consulta`, el tope por defecto de `buscar()`, la
+paginación por cursor, el generador `iterar()`, la caché opcional con
+Redis, el benchmark de rendimiento y los índices recomendados. Lo que
+sigue abierto (Fase 4 en adelante):
 
-- **Paginación por cursor**: hoy `limite`/`desde` en SQL usa `OFFSET` y en Mongo `.skip()`, que se vuelven lentos en tablas/colecciones muy grandes. La Fase 3 del roadmap pide paginación por cursor como alternativa.
-- **`buscar()` no tiene un tope por defecto**: si no pasas `limite`, se devuelven todos los registros que cumplen el filtro. Para colecciones grandes esto puede agotar memoria.
-- **Más motores NoSQL**: DynamoDB y Elasticsearch no están implementados todavía. El patrón para agregarlos es el mismo que con Redis: un adaptador nuevo en `adapters/` + una rama en `factory.py` + declarar `OPERADORES_SOPORTADOS`.
-- **Rotación automática de credenciales**: el proyecto ya es compatible con gestores de secretos (ver sección 11), pero no incluye lógica propia de rotación; eso lo maneja la plataforma de despliegue (AWS/GCP/Vault), no el código.
-- **Autenticación en la API HTTP**: `api/main.py` no tiene autenticación todavía (ni API key ni JWT) — eso es Fase 4 del roadmap, no Fase 3.
+- **Autenticación y permisos en la API HTTP**: `api/main.py` no tiene
+  autenticación (ni API key ni JWT), ni permisos por cliente, ni límite de
+  peticiones — eso es Fase 4 del roadmap.
+- **Validación de nombres de tabla/columna**: hoy el conector confía en
+  los nombres que le pasas; para exponerlo a terceros hay que validarlos
+  contra una lista permitida (Fase 4).
+- **Operadores de escritura y consistencia**: `insertar_muchos()`,
+  `actualizar_muchos()`, `upsert` y transacciones reales dentro de un
+  mismo motor (Fase 5).
+- **Esquemas y validación de datos**: definir un esquema por tabla para
+  rechazar datos inválidos antes de tocar la base (Fase 6).
+- **Observabilidad**: métricas Prometheus, trazas OpenTelemetry y
+  `request_id` en los logs (Fase 7).
+- **Más motores NoSQL**: DynamoDB y Elasticsearch no están implementados.
+  El patrón para agregarlos es el mismo que con Redis: un adaptador nuevo
+  en `adapters/`, una rama en `factory.py` y declarar
+  `OPERADORES_SOPORTADOS`.
+- **Rotación automática de credenciales**: el proyecto ya es compatible
+  con gestores de secretos (ver sección 11), pero no incluye lógica
+  propia de rotación; eso lo maneja la plataforma de despliegue.
 
 ## 14. Estructura de archivos
 
@@ -387,11 +539,15 @@ universal-db-connector/
 ├── examples/
 │   ├── ejemplo_basico.py
 │   └── ejemplo_consulta.py       # ejemplo del contrato de Consulta (Fase 2)
+├── benchmarks/
+│   └── benchmark_paginacion.py   # tiempos y memoria: tope, cursor e iterar (Fase 3)
 ├── tests/
 │   ├── conftest.py
 │   ├── test_manager.py
 │   ├── test_factory.py
 │   ├── test_saga.py
+│   ├── test_paginacion.py        # tope por defecto, cursor e iterar contra SQLite (Fase 3)
+│   ├── test_cache.py             # caché de resultados y Redis falso (Fase 3)
 │   └── integracion/              # requieren Docker (testcontainers)
 │       ├── conftest.py
 │       ├── test_sql_adapter_integracion.py
@@ -401,7 +557,8 @@ universal-db-connector/
 └── src/universal_db/
     ├── __init__.py
     ├── base_adapter.py
-    ├── consulta.py                # Consulta/Condicion/Orden/Operador (Fase 2)
+    ├── consulta.py                # Consulta/Condicion/Orden/Operador (Fases 2 y 3)
+    ├── cache.py                   # caché opcional con Redis (Fase 3)
     ├── config.py
     ├── factory.py
     ├── manager.py

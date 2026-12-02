@@ -4,14 +4,15 @@ que lance errores claros si falta configuración, sin conectar de
 verdad a ninguna base (eso se prueba en test_adapters.py).
 """
 
-import sys
 import os
+import sys
+
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from universal_db.exceptions import ErrorDeConfiguracion, TipoDeBaseNoSoportado
 from universal_db.factory import FabricaAdaptadores
-from universal_db.exceptions import TipoDeBaseNoSoportado, ErrorDeConfiguracion
 
 
 def test_tipo_no_soportado_lanza_error():

@@ -19,13 +19,24 @@ Cada adaptador declara en `OPERADORES_SOPORTADOS` qué operadores de
 `_normalizar()` antes de traducir la consulta, para fallar con un
 mensaje claro (`OperadorNoSoportado`) en vez de un error oscuro del
 driver subyacente o, peor, un resultado incorrecto silencioso.
+
+Desde la Fase 3:
+  - `buscar()` aplica un tope por defecto (`LIMITE_POR_DEFECTO`) cuando
+    la consulta no pide `limite`, para no cargar tablas enormes enteras
+    sin querer. La `Consulta` puede anular ese tope con `.todos()`.
+  - Si la consulta pide un `cursor` (paginación por keyset), el adaptador
+    lo traduce a su motor en vez de usar un OFFSET.
+  - `iterar()` recorre todos los resultados por lotes, sin cargarlos
+    todos en memoria, apoyándose en `buscar()` + cursor.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from dataclasses import replace
 from typing import Any
 
 from .consulta import Consulta, FiltroCompatible, Operador, normalizar_consulta
-from .exceptions import OperadorNoSoportado
+from .exceptions import ErrorDeConsulta, OperadorNoSoportado
 
 
 class AdaptadorBase(ABC):
@@ -39,6 +50,13 @@ class AdaptadorBase(ABC):
     SOPORTA_ORDEN: bool = True
     SOPORTA_PAGINACION: bool = True
     SOPORTA_PROYECCION: bool = True
+
+    #: Si el motor sabe continuar a partir de un valor (`cursor`) sin usar OFFSET.
+    SOPORTA_CURSOR: bool = True
+
+    #: Tope de registros que devuelve `buscar()` cuando la consulta no pide
+    #: `limite` (se puede anular con `Consulta().todos()`).
+    LIMITE_POR_DEFECTO: int = 100
 
     def _normalizar(self, filtro: FiltroCompatible) -> Consulta:
         """Convierte dict -> Consulta (compatibilidad) y valida operadores."""
@@ -60,6 +78,39 @@ class AdaptadorBase(ABC):
             raise OperadorNoSoportado(f"{type(self).__name__} no soporta paginación (limite/desde)")
         if consulta.proyeccion is not None and not self.SOPORTA_PROYECCION:
             raise OperadorNoSoportado(f"{type(self).__name__} no soporta 'proyeccion'")
+        self._validar_cursor(consulta)
+
+    def _validar_cursor(self, consulta: Consulta) -> None:
+        if consulta.cursor is None:
+            return
+        if not self.SOPORTA_CURSOR:
+            raise OperadorNoSoportado(
+                f"{type(self).__name__} no soporta paginación por cursor; "
+                f"usa 'limite'/'desde' o 'iterar()'"
+            )
+        if consulta.ordenar_por is None:
+            raise ErrorDeConsulta(
+                "La paginación por cursor necesita un orden estable: "
+                "llama antes a Consulta().ordenar(campo, direccion)."
+            )
+        if consulta.desde:
+            raise ErrorDeConsulta(
+                "No combines 'desde' (OFFSET) con 'cursor' en la misma consulta: "
+                "el cursor ya indica desde dónde continuar."
+            )
+
+    def _limite_efectivo(self, consulta: Consulta) -> int | None:
+        """Límite real a aplicar en `buscar()`: el pedido, o el tope por defecto."""
+        if consulta.sin_limite:
+            return None
+        if consulta.limite is not None:
+            return consulta.limite
+        return self.LIMITE_POR_DEFECTO
+
+    @staticmethod
+    def _con_todos(consulta: Consulta) -> Consulta:
+        """Copia la consulta anulando el tope por defecto, sin mutar la original."""
+        return replace(consulta, sin_limite=True)
 
     @abstractmethod
     def buscar(self, tabla_o_coleccion: str, filtro: FiltroCompatible = None) -> list[dict[str, Any]]:
@@ -67,7 +118,48 @@ class AdaptadorBase(ABC):
 
         `filtro` acepta un dict simple de igualdad o una `Consulta`
         (ver consulta.py) con operadores, orden, paginación y proyección.
+        Si la consulta no pide `limite`, se devuelven como máximo
+        `LIMITE_POR_DEFECTO` registros (usa `Consulta().todos()` para traerlos todos).
         """
+
+    def iterar(
+        self,
+        tabla_o_coleccion: str,
+        filtro: FiltroCompatible = None,
+        tamano_lote: int = 1000,
+        campo_cursor: str = "id",
+    ) -> Iterator[dict[str, Any]]:
+        """Genera todos los registros que cumplen la consulta, por lotes.
+
+        Procesa grandes volúmenes sin cargarlos todos en memoria: pide
+        `tamano_lote` registros, los entrega uno a uno, y continúa desde
+        el último con paginación por cursor sobre `campo_cursor`.
+
+        Se ignoran el `limite`, `desde`, `cursor` y `ordenar_por` del
+        filtro de entrada: `iterar` recorre TODO, ordenando por
+        `campo_cursor` ascendente. Los adaptadores con streaming nativo
+        (Mongo, Firebase) o con carga completa en una sola pasada (Redis)
+        lo sobrescriben.
+        """
+        consulta = self._normalizar(filtro)
+        cursor: Any | None = None
+        while True:
+            lote = self.buscar(
+                tabla_o_coleccion,
+                Consulta(
+                    condiciones=list(consulta.condiciones),
+                    proyeccion=consulta.proyeccion,
+                )
+                .ordenar(campo_cursor, "asc")
+                .paginar(tamano_lote, 0)
+                .desde_cursor(cursor),
+            )
+            if not lote:
+                return
+            yield from lote
+            if len(lote) < tamano_lote:
+                return
+            cursor = lote[-1][campo_cursor]
 
     @abstractmethod
     def insertar(self, tabla_o_coleccion: str, datos: dict[str, Any]) -> Any:

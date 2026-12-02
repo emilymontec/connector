@@ -4,8 +4,9 @@ base de datos real corriendo). Las pruebas contra bases reales van en
 test_adapters.py y se saltan si no hay conexión disponible.
 """
 
-import sys
 import os
+import sys
+
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -41,7 +42,8 @@ class AdaptadorFalso(AdaptadorBase):
     def eliminar(self, tabla_o_coleccion, filtro):
         antes = len(self.datos.get(tabla_o_coleccion, []))
         self.datos[tabla_o_coleccion] = [
-            r for r in self.datos.get(tabla_o_coleccion, [])
+            r
+            for r in self.datos.get(tabla_o_coleccion, [])
             if not all(r.get(k) == v for k, v in filtro.items())
         ]
         return antes - len(self.datos[tabla_o_coleccion])

@@ -17,7 +17,10 @@ pytestmark = [pytest.mark.integracion, requiere_docker]
 @pytest.fixture
 def adaptador(mongo_url_y_base):
     url, base = mongo_url_y_base
-    adaptador = AdaptadorMongo(url_conexion=url, nombre_base=base, tiempo_espera_ms=3000)
+    # 10s de espera de selección de servidor: el primer arranque de un
+    # contenedor Mongo puede tardar más que el valor por defecto y hacía
+    # fallar la primera prueba de forma intermitente.
+    adaptador = AdaptadorMongo(url_conexion=url, nombre_base=base, tiempo_espera_ms=10000)
     yield adaptador
     adaptador.base["usuarios"].delete_many({})
     adaptador.cerrar()

@@ -27,3 +27,11 @@ class OperadorNoSoportado(ErrorConectorDB):
     Por ejemplo: `contiene` en Redis, o en un motor que no tiene forma
     razonable de hacer búsqueda de subcadena sin traer todo a memoria.
     """
+
+
+class ErrorDeConsulta(ErrorConectorDB):
+    """La Consulta está mal formada (no es que el motor no la soporte).
+
+    Por ejemplo: pedir paginación por cursor sin haber definido un orden,
+    o combinar `desde` (OFFSET) con `cursor` en la misma consulta.
+    """

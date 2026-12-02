@@ -9,8 +9,8 @@ proyección) contra los dos adaptadores, comparando los resultados
 campo por campo (ignorando el id, que cada motor genera distinto).
 """
 
-import sqlalchemy
 import pytest
+import sqlalchemy
 
 from universal_db.adapters.mongo_adapter import AdaptadorMongo
 from universal_db.adapters.sql_adapter import AdaptadorSQL
@@ -32,6 +32,12 @@ DATOS = [
 def adaptador_sql(postgres_url):
     motor = sqlalchemy.create_engine(postgres_url)
     with motor.begin() as conexion:
+        # La tabla se recrea en cada test: el contenedor de Postgres es de
+        # alcance módulo y esta prueba está parametrizada, así que sin el
+        # DROP la segunda parametrización fallaría con
+        # "relation personas already exists" y arrastraría las filas de la
+        # prueba anterior.
+        conexion.execute(sqlalchemy.text("DROP TABLE IF EXISTS personas"))
         conexion.execute(
             sqlalchemy.text(
                 "CREATE TABLE personas (id SERIAL PRIMARY KEY, nombre TEXT, edad INTEGER, pais TEXT)"
@@ -49,7 +55,10 @@ def adaptador_sql(postgres_url):
 @pytest.fixture
 def adaptador_mongo(mongo_url_y_base):
     url, base = mongo_url_y_base
-    adaptador = AdaptadorMongo(url_conexion=url, nombre_base=base, tiempo_espera_ms=3000)
+    adaptador = AdaptadorMongo(url_conexion=url, nombre_base=base, tiempo_espera_ms=10000)
+    # Limpia primero para que la prueba sea idempotente aunque una corrida
+    # anterior se haya interrumpido antes de su teardown.
+    adaptador.base["personas"].delete_many({})
     for persona in DATOS:
         adaptador.insertar("personas", persona)
     yield adaptador
