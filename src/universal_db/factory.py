@@ -21,17 +21,30 @@ redactado si se cambia la lista de campos sensibles más adelante.
 Desde la Fase 5, una base puede declarar un bloque `idempotencia` en el
 YAML (`url`, `ttl`, `prefijo`; mismos campos que `cache`, reutiliza
 `CacheRedis` como almacén). En ese caso el adaptador se envuelve, AL
-FINAL (por fuera de caché y redacción), en `AdaptadorConIdempotencia`:
-así una escritura retenida por una `clave_idempotencia` ya usada ni
-siquiera llega a tocar la caché ni la redacción de la segunda vez — se
-corta en el punto más externo posible.
+FINAL (por fuera de todo lo demás, incluyendo los esquemas de la Fase
+6), en `AdaptadorConIdempotencia`: así una escritura retenida por una
+`clave_idempotencia` ya usada ni siquiera llega a validarse de nuevo
+contra el esquema, ni a tocar la caché o la redacción — se corta en el
+punto más externo posible.
+
+Desde la Fase 6, una base puede declarar un bloque `esquemas` en el
+YAML, mapeando nombre de tabla/colección a la ruta de un modelo de
+Pydantic como texto (`"modulo.submodulo:NombreDeClase"`, igual que un
+entry point): en ese caso el adaptador se envuelve en
+`AdaptadorConEsquema`, que valida los datos ANTES de
+`insertar`/`actualizar`/etc. (ver `esquema.py`). Se declara como ruta de
+texto (no la clase importada directamente) porque el YAML no puede
+guardar una clase de Python — se resuelve con `importlib` al armar el
+adaptador.
 """
 
+import importlib
 from typing import Any
 
 from .adapters import AdaptadorFirebase, AdaptadorMongo, AdaptadorRedis, AdaptadorSQL
 from .base_adapter import AdaptadorBase
 from .cache import PREFIJO_CACHE_POR_DEFECTO, TTL_POR_DEFECTO, AdaptadorConCache, CacheRedis
+from .esquema import AdaptadorConEsquema
 from .exceptions import ErrorDeConfiguracion, TipoDeBaseNoSoportado
 from .idempotencia import AdaptadorConIdempotencia
 from .redaccion import AdaptadorConRedaccion
@@ -53,6 +66,10 @@ class FabricaAdaptadores:
         campos_sensibles = configuracion.get("campos_sensibles")
         if campos_sensibles:
             adaptador = AdaptadorConRedaccion(adaptador, campos_sensibles)
+
+        esquemas_cfg = configuracion.get("esquemas")
+        if esquemas_cfg:
+            adaptador = AdaptadorConEsquema(adaptador, FabricaAdaptadores.resolver_esquemas(nombre, esquemas_cfg))
 
         idempotencia_cfg = configuracion.get("idempotencia")
         if idempotencia_cfg:
@@ -89,6 +106,27 @@ class FabricaAdaptadores:
             prefijo=idempotencia_cfg.get("prefijo", "udb:idemp:"),
         )
         return AdaptadorConIdempotencia(adaptador, almacen)
+
+    @staticmethod
+    def resolver_esquemas(nombre: str, esquemas_cfg: dict[str, str]) -> dict[str, Any]:
+        resueltos = {}
+        for tabla_o_coleccion, ruta in esquemas_cfg.items():
+            if ":" not in ruta:
+                raise ErrorDeConfiguracion(
+                    f"bases_datos.{nombre}.esquemas.{tabla_o_coleccion} debe tener la forma "
+                    f"'modulo.submodulo:NombreDeClase', se recibió: {ruta!r}"
+                )
+            nombre_modulo, nombre_clase = ruta.split(":", 1)
+            try:
+                modulo = importlib.import_module(nombre_modulo)
+                clase = getattr(modulo, nombre_clase)
+            except (ImportError, AttributeError) as error:
+                raise ErrorDeConfiguracion(
+                    f"No se pudo importar el esquema '{ruta}' para "
+                    f"bases_datos.{nombre}.esquemas.{tabla_o_coleccion}: {error}"
+                ) from error
+            resueltos[tabla_o_coleccion] = clase
+        return resueltos
 
     @staticmethod
     def _crear_base(nombre: str, configuracion: dict[str, Any]) -> AdaptadorBase:

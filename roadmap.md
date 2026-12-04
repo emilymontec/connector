@@ -88,11 +88,11 @@
  
 **Objetivo:** detectar errores de datos antes de que lleguen a la base.
  
-- [ ] Permitir definir un esquema por colección o tabla (con Pydantic o similar).
-- [ ] Validar los datos antes de `insertar` y `actualizar`, con mensajes de error claros.
-- [ ] Detectar y reportar diferencias entre el esquema definido y la estructura real de la base.
-- [ ] Integrar Alembic para documentar y versionar cambios de esquema en bases SQL.
-- [ ] Ofrecer un comando para generar el esquema a partir de una base existente (introspección).
+- [x] Permitir definir un esquema por colección o tabla (con Pydantic o similar).
+- [x] Validar los datos antes de `insertar` y `actualizar`, con mensajes de error claros.
+- [x] Detectar y reportar diferencias entre el esquema definido y la estructura real de la base.
+- [x] Integrar Alembic para documentar y versionar cambios de esquema en bases SQL.
+- [x] Ofrecer un comando para generar el esquema a partir de una base existente (introspección).
 **Criterio de éxito:** un dato con tipo incorrecto se rechaza antes de tocar la base, con un mensaje que indica el campo y el problema.
  
 ---

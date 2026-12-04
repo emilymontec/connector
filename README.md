@@ -486,10 +486,124 @@ Es distinto del problema que resuelven los reintentos de
 `reintentos.py`/Saga: esos reintentan automáticamente ante un error de
 red (el intento nunca llegó a aplicarse, o no se sabe si llegó); la
 idempotencia protege el caso en que SÍ se aplicó pero la confirmación
-se perdió. En la API HTTP (sección 8), esto se activa con el header
+se perdió. En la API HTTP (sección 9), esto se activa con el header
 `Idempotency-Key` en cualquier endpoint de escritura.
 
-## 8. Exponerlo como servicio HTTP (FastAPI)
+## 8. Esquemas, validación y migraciones (Fase 6)
+
+### Esquema por tabla/colección, con Pydantic
+
+Un modelo de Pydantic normal describe la forma esperada de los datos de
+una tabla/colección. Se asocia en el YAML con un bloque `esquemas`
+(ruta como texto, porque el YAML no puede guardar una clase de Python):
+
+```python
+# examples/esquemas_ejemplo.py
+from pydantic import BaseModel
+
+class Pedido(BaseModel):
+    cliente: str
+    total: float
+    estado: str = "pendiente"
+```
+
+```yaml
+bases_datos:
+  ventas:
+    tipo: postgresql
+    url: ${PG_VENTAS_URL}
+    esquemas:
+      pedidos: "examples.esquemas_ejemplo:Pedido"
+```
+
+Con eso, `insertar`/`actualizar`/`insertar_muchos`/`actualizar_muchos`/
+`upsert` rechazan datos que no cumplen el modelo ANTES de tocar la
+base, con un mensaje que dice el campo y el problema exactos:
+
+```python
+ventas.insertar("pedidos", {"cliente": "Ana", "total": "no es un número"})
+# ErrorDeValidacion: pedidos.total: Input should be a valid number [...]
+```
+
+También se puede usar directo, sin pasar por el YAML (por ejemplo, en
+pruebas):
+
+```python
+from universal_db.esquema import AdaptadorConEsquema
+
+adaptador_validado = AdaptadorConEsquema(adaptador_real, {"pedidos": Pedido})
+```
+
+**Dos niveles de exigencia, a propósito**: `insertar()`/
+`insertar_muchos()` exigen el modelo COMPLETO (todos los campos
+requeridos deben venir). `actualizar()`/`actualizar_muchos()`/
+`upsert()` validan SOLO los campos presentes en `datos`, cada uno
+contra el tipo que el modelo declara para ese campo — una
+actualización parcial no tiene por qué traer todos los campos, así que
+exigir el modelo completo ahí rechazaría actualizaciones legítimas por
+"campos faltantes" que en realidad no se estaban tocando. Un campo que
+el modelo no declara simplemente no se valida (el esquema no es una
+lista blanca estricta de columnas permitidas).
+
+### Detectar que el modelo quedó desactualizado respecto a la base
+
+`comparar_esquema_sql()` refleja la tabla real (SQL) y la compara
+contra el modelo: columnas que el modelo espera y no están, columnas
+que la tabla tiene y el modelo no declara, y tipos que no coinciden.
+
+```python
+from universal_db.esquema import comparar_esquema_sql
+
+reporte = comparar_esquema_sql(ventas, "pedidos", Pedido)
+print(reporte)  # "El esquema coincide..." o el detalle de las diferencias
+assert reporte.coincide
+```
+
+Es una herramienta de diagnóstico (para correr en CI o manualmente),
+no algo que bloquee `insertar`/`actualizar` en tiempo real — esos ya
+los protege el nivel de aplicación de arriba. NoSQL (Mongo/Firebase/
+Redis) no tiene una "estructura real" fija contra la cual comparar
+(son schemaless por diseño), así que esta función es específica de SQL.
+
+### Migraciones con Alembic
+
+`migrations/env.py` no requiere declarar modelos de SQLAlchemy aparte:
+toma la `url` y el bloque `esquemas` directamente de
+`config/databases.yaml` para la base que le indiques, y convierte esos
+mismos modelos de Pydantic en el `target_metadata` que Alembic compara
+contra la base real — es decir, el esquema que usa Alembic para generar
+migraciones es EXACTAMENTE el mismo que valida los datos en tiempo de
+ejecución, no una copia que se pueda desincronizar.
+
+```bash
+# Primera vez: generar la carpeta de versiones ya está hecho (migrations/versions/)
+alembic -x base=ventas revision --autogenerate -m "agregar columna total a pedidos"
+alembic -x base=ventas upgrade head
+```
+
+Si la base no declara `esquemas` en el YAML, Alembic sigue funcionando
+para migraciones escritas a mano (`alembic revision -m "..."`, editando
+el archivo generado en `migrations/versions/`), solo que sin
+autogenerate basado en los modelos.
+
+### Generar un modelo a partir de una tabla que ya existe
+
+Para el caso contrario (una tabla que ya tiene datos y todavía no tiene
+un modelo de Pydantic que la describa), `scripts/generar_esquema.py`
+hace la introspección y genera el código:
+
+```bash
+python scripts/generar_esquema.py --base ventas --tabla pedidos --clase Pedido
+```
+
+Imprime el código a stdout (no escribe ningún archivo ni lo importa
+automáticamente) para que se revise antes de incorporarlo: la
+introspección puede adivinar un tipo más genérico de lo que en
+realidad es — por ejemplo, una columna de texto que en la práctica solo
+guarda 3 valores fijos se genera como `str`, no como un `Enum` de esos
+3 valores.
+
+## 9. Exponerlo como servicio HTTP (FastAPI)
 
 Si otra app (que no sea Python) necesita usar el conector, puedes
 levantar la API incluida en `api/main.py`:
@@ -499,7 +613,7 @@ uvicorn api.main:app --reload --port 8000
 ```
 
 Antes necesitas `config/clientes.yaml` (copia `config/clientes.example.yaml`)
-con al menos un cliente — ver sección 12 (Seguridad), porque **todos los
+con al menos un cliente — ver sección 13 (Seguridad), porque **todos los
 endpoints salvo `/salud` requieren el header `X-API-Key`**.
 
 Endpoints disponibles:
@@ -526,7 +640,7 @@ primera vez en vez de repetir la escritura; si no la tiene configurada,
 el header simplemente se ignora (no es un error pedirlo donde no está
 disponible).
 
-## 9. Integración continua (CI) y calidad de código
+## 10. Integración continua (CI) y calidad de código
 
 El archivo `.github/workflows/ci.yml` corre en cada `push` o `pull
 request` a `main`, con cuatro jobs independientes:
@@ -576,7 +690,7 @@ pip install pre-commit
 pre-commit install
 ```
 
-## 10. Logging y monitoreo (Sentry opcional)
+## 11. Logging y monitoreo (Sentry opcional)
 
 `src/universal_db/logging_config.py` configura logs estructurados en
 consola. Si defines `SENTRY_DSN` en tu `.env`, los errores también se
@@ -589,7 +703,7 @@ from universal_db.logging_config import configurar_logging
 configurar_logging(nivel="INFO")
 ```
 
-## 11. Gestión de secretos en producción
+## 12. Gestión de secretos en producción
 
 El proyecto ya separa credenciales (`.env`) de estructura
 (`databases.yaml`), que es justo lo que piden los gestores de
@@ -599,7 +713,7 @@ que no hace falta cambiar código, solo configurar en la plataforma de
 despliegue que esas variables (`PG_VENTAS_URL`, `MONGO_LOGS_URL`,
 etc.) vengan del gestor de secretos en vez de un archivo `.env` local.
 
-## 12. Seguridad (Fase 4)
+## 13. Seguridad (Fase 4)
 
 ### Autenticación por API key y permisos por cliente
 
@@ -699,34 +813,37 @@ existe donde sí se ve la petición HTTP entrante.
 
 - Crea un usuario de base de datos distinto para la app, con solo los permisos que necesita (nunca uses el usuario administrador) — esto es un control en la base de datos, independiente de los permisos por cliente de la API.
 - Guarda `firebase-admin.json`, `.env`, `config/databases.yaml` y `config/clientes.yaml` fuera del control de versiones (ya están en `.gitignore`).
-- `bandit` y `pip-audit` corren en cada CI (ver sección 9) — revisa sus hallazgos antes de ignorarlos.
+- `bandit` y `pip-audit` corren en cada CI (ver sección 10) — revisa sus hallazgos antes de ignorarlos.
 
-## 13. Pendientes / lo que deberías revisar según tu caso
+## 14. Pendientes / lo que deberías revisar según tu caso
 
 Las Fases 1 (pruebas de integración y calidad), 2 (contrato de consultas
-unificado), 3 (paginación y rendimiento), 4 (seguridad) y 5 (operadores
-de escritura y consistencia) del roadmap ya están implementadas:
-`testcontainers`, cobertura con `pytest-cov`, ruff/mypy/pre-commit, el
-objeto `Consulta`, el tope por defecto de `buscar()`, la paginación por
-cursor, el generador `iterar()`, la caché opcional con Redis, el
-benchmark de rendimiento, los índices recomendados, autenticación por
-API key, permisos por cliente, validación de identificadores SQL, rate
-limiting, redacción de campos sensibles, auditoría de escrituras,
-`bandit`/`pip-audit` en CI, `insertar_muchos()`/`actualizar_muchos()`
-(atómicos de verdad en SQL, Redis y Firebase; en Mongo solo si el
-servidor soporta transacciones multi-documento), `upsert()` (atómico
-nativo en Mongo), transacciones reales dentro de SQL
-(`gestor.transaccion()`), Saga con reintentos por paso y tiempo máximo,
-e idempotencia opcional en las operaciones de escritura. Lo que sigue
-abierto (Fase 6 en adelante):
+unificado), 3 (paginación y rendimiento), 4 (seguridad), 5 (operadores
+de escritura y consistencia) y 6 (esquemas, validación y migraciones)
+del roadmap ya están implementadas: `testcontainers`, cobertura con
+`pytest-cov`, ruff/mypy/pre-commit, el objeto `Consulta`, el tope por
+defecto de `buscar()`, la paginación por cursor, el generador
+`iterar()`, la caché opcional con Redis, el benchmark de rendimiento,
+los índices recomendados, autenticación por API key, permisos por
+cliente, validación de identificadores SQL, rate limiting, redacción de
+campos sensibles, auditoría de escrituras, `bandit`/`pip-audit` en CI,
+`insertar_muchos()`/`actualizar_muchos()` (atómicos de verdad en SQL,
+Redis y Firebase; en Mongo solo si el servidor soporta transacciones
+multi-documento), `upsert()` (atómico nativo en Mongo), transacciones
+reales dentro de SQL (`gestor.transaccion()`), Saga con reintentos por
+paso y tiempo máximo, idempotencia opcional en las operaciones de
+escritura, esquemas por tabla con Pydantic (`AdaptadorConEsquema`),
+`comparar_esquema_sql()`, Alembic (`migrations/`) y el comando de
+introspección (`scripts/generar_esquema.py`). Lo que sigue abierto
+(Fase 7 en adelante):
 
-- **JWT como alternativa a API key**: el roadmap pedía "API key o JWT"; se implementó API key (ver sección 12). JWT queda como extensión posible, acotada a `ControlAcceso.autenticar()`.
-- **Rate limiting distribuido**: el limitador actual es por proceso (ver sección 12); para un límite exacto con varios workers/réplicas, el contador tendría que vivir en Redis.
+- **JWT como alternativa a API key**: el roadmap pedía "API key o JWT"; se implementó API key (ver sección 13). JWT queda como extensión posible, acotada a `ControlAcceso.autenticar()`.
+- **Rate limiting distribuido**: el limitador actual es por proceso (ver sección 13); para un límite exacto con varios workers/réplicas, el contador tendría que vivir en Redis.
 - **Auditoría de lecturas**: hoy solo se audita escritura/eliminación (como pide el roadmap); auditar también `buscar()` sería mucho más ruido de log y no estaba en el criterio de éxito de la Fase 4.
 - **Transacciones reales en Mongo/Redis/Firebase**: `gestor.transaccion()` hoy solo funciona con SQL (ver sección 7); Mongo podría sumarse con sesiones si siempre corre como replica set, pero eso no se puede asumir por defecto.
 - **ON CONFLICT nativo para `upsert()` en SQL**: la versión actual es "buscar, luego decidir" dentro de una transacción (ver sección 7); una versión por dialecto (`INSERT ... ON CONFLICT` en Postgres/SQLite, `ON DUPLICATE KEY UPDATE` en MySQL) sería más segura ante concurrencia, pero exige que el filtro coincida con una restricción UNIQUE real de la tabla, así que se dejó fuera para no introducir ese acoplamiento implícito sin que quede claro en el código.
-- **Esquemas y validación de datos**: definir un esquema por tabla para
-  rechazar datos inválidos antes de tocar la base (Fase 6).
+- **`comparar_esquema_sql()` es solo de diagnóstico**: no bloquea el arranque ni `insertar`/`actualizar` si el modelo quedó desactualizado respecto a la tabla real (ver sección 8); hay que correrlo a propósito (manualmente o en CI).
+- **Esquemas en NoSQL son solo de aplicación**: `AdaptadorConEsquema` valida igual en Mongo/Firebase/Redis, pero no hay un "esquema real" de la base contra el cual compararlo (son schemaless por diseño) — `comparar_esquema_sql()`/Alembic son específicos de SQL.
 - **Observabilidad**: métricas Prometheus, trazas OpenTelemetry y
   `request_id` en los logs (Fase 7).
 - **Más motores NoSQL**: DynamoDB y Elasticsearch no están implementados.
@@ -734,10 +851,10 @@ abierto (Fase 6 en adelante):
   en `adapters/`, una rama en `factory.py` y declarar
   `OPERADORES_SOPORTADOS`.
 - **Rotación automática de credenciales**: el proyecto ya es compatible
-  con gestores de secretos (ver sección 11), pero no incluye lógica
+  con gestores de secretos (ver sección 12), pero no incluye lógica
   propia de rotación; eso lo maneja la plataforma de despliegue.
 
-## 14. Estructura de archivos
+## 15. Estructura de archivos
 
 ```
 universal-db-connector/
@@ -749,6 +866,13 @@ universal-db-connector/
 ├── .env.example
 ├── Dockerfile
 ├── docker-compose.yml
+├── alembic.ini                  # migraciones SQL (Fase 6)
+├── migrations/
+│   ├── env.py                   # toma url + esquemas directo de config/databases.yaml
+│   ├── script.py.mako
+│   └── versions/
+├── scripts/
+│   └── generar_esquema.py       # comando de introspección: tabla SQL -> modelo Pydantic (Fase 6)
 ├── .github/
 │   └── workflows/
 │       └── ci.yml               # lint + pruebas unitarias + pruebas de integración
@@ -760,7 +884,8 @@ universal-db-connector/
 ├── examples/
 │   ├── ejemplo_basico.py
 │   ├── ejemplo_consulta.py       # ejemplo del contrato de Consulta (Fase 2)
-│   └── ejemplo_lotes_y_transacciones.py  # lotes, upsert, transaccion(), Saga mejorada (Fase 5)
+│   ├── ejemplo_lotes_y_transacciones.py  # lotes, upsert, transaccion(), Saga mejorada (Fase 5)
+│   └── esquemas_ejemplo.py       # modelos de Pydantic de ejemplo (Fase 6)
 ├── benchmarks/
 │   └── benchmark_paginacion.py   # tiempos y memoria: tope, cursor e iterar (Fase 3)
 ├── tests/
@@ -777,6 +902,8 @@ universal-db-connector/
 │   ├── test_seguridad_sql.py     # validación de identificadores SQL (Fase 4)
 │   ├── test_lotes_y_transacciones.py  # insertar_muchos/actualizar_muchos/upsert/transaccion contra SQLite (Fase 5)
 │   ├── test_idempotencia.py      # AdaptadorConIdempotencia (Fase 5)
+│   ├── test_esquema.py           # AdaptadorConEsquema con un adaptador en memoria (Fase 6)
+│   ├── test_esquema_sql.py       # comparar_esquema_sql/metadata_desde_esquemas/generar_modelo_desde_tabla contra SQLite (Fase 6)
 │   └── integracion/              # requieren Docker (testcontainers)
 │       ├── conftest.py
 │       ├── test_sql_adapter_integracion.py
@@ -793,6 +920,7 @@ universal-db-connector/
     ├── redaccion.py               # oculta campos sensibles (Fase 4)
     ├── auditoria.py               # log de auditoría de escrituras (Fase 4)
     ├── idempotencia.py             # que un reintento no duplique datos (Fase 5)
+    ├── esquema.py                  # esquemas con Pydantic, comparar_esquema_sql, Alembic (Fase 6)
     ├── config.py
     ├── factory.py
     ├── manager.py                  # + transaccion() (Fase 5)

@@ -7,6 +7,10 @@ redis==5.2.1
 PyYAML==6.0.2
 python-dotenv==1.0.1
 tenacity==9.0.0
+pydantic==2.10.3
+
+# Para versionar cambios de esquema en bases SQL (Fase 6, ver migrations/)
+alembic==1.14.0
 
 # Para exponer el conector como servicio HTTP (api/main.py)
 fastapi==0.115.6

@@ -4,6 +4,13 @@ from .auth import Cliente, ControlAcceso, PermisoBase, cargar_clientes
 from .base_adapter import AdaptadorBase, ResultadoUpsert
 from .cache import AdaptadorConCache, CacheRedis
 from .consulta import Condicion, Consulta, Operador, Orden, normalizar_consulta, siguiente_cursor
+from .esquema import (
+    AdaptadorConEsquema,
+    ReporteEsquema,
+    comparar_esquema_sql,
+    generar_modelo_desde_tabla,
+    metadata_desde_esquemas,
+)
 from .factory import FabricaAdaptadores
 from .idempotencia import AdaptadorConIdempotencia
 from .manager import GestorBases
@@ -26,6 +33,11 @@ __all__ = [
     "AdaptadorConCache",
     "AdaptadorConRedaccion",
     "AdaptadorConIdempotencia",
+    "AdaptadorConEsquema",
+    "ReporteEsquema",
+    "comparar_esquema_sql",
+    "generar_modelo_desde_tabla",
+    "metadata_desde_esquemas",
     "Saga",
     "Paso",
     "ErrorDeSaga",

@@ -15,6 +15,13 @@ bases_datos:
     idempotencia:
       url: ${REDIS_IDEMPOTENCIA_URL}
       ttl: 86400   # 24h: tiempo que un cliente podría tardar en reintentar
+    # Fase 6: valida los datos contra el modelo de Pydantic ANTES de
+    # insertar/actualizar (ver examples/esquemas_ejemplo.py). La ruta es
+    # texto ("modulo:Clase") porque el YAML no puede guardar una clase de
+    # Python directamente; se resuelve con importlib al arrancar.
+    esquemas:
+      pedidos: "examples.esquemas_ejemplo:Pedido"
+      clientes: "examples.esquemas_ejemplo:Cliente"
 
   logs:
     tipo: mongodb

@@ -72,3 +72,13 @@ class ErrorDeTransaccionNoSoportada(ErrorConectorDB):
 
 class ErrorDeSagaTiempoExcedido(ErrorConectorDB):
     """Un paso de la Saga superó su `tiempo_max_segundos` (incluyendo reintentos)."""
+
+
+class ErrorDeValidacion(ErrorConectorDB):
+    """Los datos no cumplen el esquema registrado para esta tabla/colección (Fase 6).
+
+    Se lanza ANTES de tocar la base — ver `AdaptadorConEsquema` en
+    `esquema.py`. El mensaje siempre nombra el campo y el problema
+    concreto (nunca solo "datos inválidos"), para que se pueda corregir
+    sin tener que adivinar.
+    """
