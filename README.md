@@ -613,7 +613,7 @@ uvicorn api.main:app --reload --port 8000
 ```
 
 Antes necesitas `config/clientes.yaml` (copia `config/clientes.example.yaml`)
-con al menos un cliente — ver sección 13 (Seguridad), porque **todos los
+con al menos un cliente — ver sección 14 (Seguridad), porque **todos los
 endpoints salvo `/salud` requieren el header `X-API-Key`**.
 
 Endpoints disponibles:
@@ -645,7 +645,7 @@ disponible).
 El archivo `.github/workflows/ci.yml` corre en cada `push` o `pull
 request` a `main`, con cuatro jobs independientes:
 
-1. **`lint`**: `ruff check`, `ruff format --check` y `mypy` sobre `src/` y `tests/`.
+1. **`lint`**: `ruff check`, `ruff format --check` y `mypy` sobre `src/`, `tests/`, `api/`, `scripts/`, `migrations/`, `benchmarks/` y `examples/`.
 2. **`seguridad`** (Fase 4): `bandit` (busca patrones de código inseguro, como `eval` o SQL armado por concatenación) y `pip-audit` (busca CVEs conocidos en las dependencias instaladas).
 3. **`pruebas_unitarias`**: `pytest` sobre todo menos `tests/integracion`, con cobertura (`pytest-cov`) y falla si baja de 80% (`--cov-fail-under=80`).
 4. **`pruebas_integracion`**: corre solo `tests/integracion`, que usa `testcontainers` para levantar Postgres, MongoDB y Redis **reales y efímeros** (requiere Docker en el runner). Es más lenta a propósito, por eso está separada del job de unitarias.
@@ -662,8 +662,8 @@ pytest tests --ignore=tests/integracion --cov=src/universal_db --cov-report=term
 pytest tests/integracion -m integracion -v
 
 # Lint y tipos:
-ruff check src tests benchmarks
-ruff format --check src tests benchmarks
+ruff check src tests api scripts migrations benchmarks examples
+ruff format --check src tests api scripts migrations benchmarks examples
 mypy src/universal_db
 
 # Seguridad:
@@ -690,20 +690,110 @@ pip install pre-commit
 pre-commit install
 ```
 
-## 11. Logging y monitoreo (Sentry opcional)
+## 11. Observabilidad (Fase 7)
+
+### Métricas en formato Prometheus
+
+Cada operación contra cada base queda instrumentada automáticamente
+(no hay que configurar nada): `GET /metricas` expone, en formato
+Prometheus, tres series:
+
+- `udb_operaciones_total{base, operacion, resultado}` — contador. Con
+  PromQL: `rate(udb_operaciones_total[1m])` da las consultas por
+  segundo, por base y operación.
+- `udb_latencia_segundos{base, operacion}` — histograma. Con
+  `histogram_quantile(0.95, sum by (le, base, operacion) (rate(udb_latencia_segundos_bucket[5m])))`
+  se saca la latencia p95.
+- `udb_errores_total{base, operacion, tipo_error}` — contador, para
+  saber qué tipo de excepción está fallando sin ir a buscar en los
+  logs.
+
+```bash
+curl http://localhost:8000/metricas
+```
+
+Apunta tu Prometheus a esa ruta (ejemplo de configuración en
+`grafana/prometheus-scrape-ejemplo.yml`) e importa
+`grafana/dashboard-ejemplo.json` en Grafana (pide elegir el datasource
+de Prometheus al importarlo) para un punto de partida con paneles de
+consultas por segundo, latencia p95/p50, errores y tasa de error.
+
+### Trazas distribuidas con OpenTelemetry
+
+Cada operación abre un span `udb.<operacion>` con atributos `db.base`/
+`db.tabla`. Si `opentelemetry-instrumentation-fastapi` está instalado
+(ya está en `requirements.txt`), la API HTTP se instrumenta sola al
+arrancar: el span de la petición HTTP contiene anidados los spans de
+cada operación de base que esa petición haga, así que una traza
+completa se puede seguir de principio a fin — justo lo que pide el
+roadmap ("seguir una petición a través de la API y las bases").
+
+Para exportar los spans a un backend real (Jaeger, Tempo, un
+Collector...), define `OTEL_EXPORTER_OTLP_ENDPOINT` en el entorno antes
+de arrancar:
+
+```bash
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+uvicorn api.main:app
+```
+
+Sin esa variable, los spans se siguen creando (las métricas de
+Prometheus no dependen de esto) pero no se exportan a ningún lado.
+
+### `request_id` en los logs
+
+Cada petición HTTP recibe un `request_id` — se reutiliza el header
+`X-Request-ID` si el cliente ya mandó uno, o se genera un `uuid4`
+nuevo si no — que queda en la respuesta (mismo header) y en TODAS las
+líneas de log que esa petición genere:
+
+```
+2026-12-04 ... | INFO | universal_db.auditoria | [req=a1b2c3d4-...] | auditoria {"operacion": "insertar", ...}
+```
+
+Así, ante un error, se puede filtrar el log completo de una petición
+por su `request_id` sin tener que adivinar por la hora. Si usas
+`universal_db` como librería (sin pasar por la API HTTP), puedes fijar
+tu propio `request_id` (por ejemplo, el id de un job o un mensaje de
+cola) con `establecer_id_peticion()`/`restablecer_id_peticion()` de
+`universal_db.logging_config`.
+
+### `/salud`: liveness y readiness por separado
+
+- `GET /salud/viva` — **liveness**: el proceso responde, sin tocar
+  ninguna base. Si esto falla, el proceso está colgado y hay que
+  reiniciarlo (así lo interpreta Kubernetes con un `livenessProbe`).
+- `GET /salud/lista` — **readiness**: el estado real de cada base
+  (`gestor.probar_todas()`); responde `503` si alguna falla. Si esto
+  falla pero `/salud/viva` sigue bien, el proceso está sano pero no
+  debería recibir tráfico todavía (una base reiniciando, por ejemplo) —
+  no hace falta reiniciar el proceso por esto.
+- `GET /salud` — alias de `/salud/lista`, por compatibilidad con
+  versiones previas de esta API.
+
+Con el criterio de éxito del roadmap en mente ("ante un problema de
+latencia, identificar en menos de cinco minutos qué base o qué consulta
+lo causa"): `/salud/lista` dice SI alguna base está mal; `/metricas`
+(o el dashboard de Grafana) dice CUÁL operación en CUÁL base tiene
+latencia alta o está fallando; y la traza de OpenTelemetry de una
+petición lenta en particular dice EXACTAMENTE qué paso de esa petición
+tardó.
+
+## 12. Logging y monitoreo (Sentry opcional)
 
 `src/universal_db/logging_config.py` configura logs estructurados en
-consola. Si defines `SENTRY_DSN` en tu `.env`, los errores también se
-envían automáticamente a Sentry, sin cambiar nada más en el código.
-Si no defines `SENTRY_DSN`, el proyecto sigue funcionando igual, solo
-con logs en consola.
+consola, con `request_id` en cada línea (ver sección 11). Si defines
+`SENTRY_DSN` en tu `.env`, los errores también se envían
+automáticamente a Sentry, sin cambiar nada más en el código. Si no
+defines `SENTRY_DSN`, el proyecto sigue funcionando igual, solo con
+logs en consola.
 
 ```python
 from universal_db.logging_config import configurar_logging
 configurar_logging(nivel="INFO")
 ```
 
-## 12. Gestión de secretos en producción
+## 13. Gestión de secretos en producción
 
 El proyecto ya separa credenciales (`.env`) de estructura
 (`databases.yaml`), que es justo lo que piden los gestores de
@@ -713,7 +803,7 @@ que no hace falta cambiar código, solo configurar en la plataforma de
 despliegue que esas variables (`PG_VENTAS_URL`, `MONGO_LOGS_URL`,
 etc.) vengan del gestor de secretos en vez de un archivo `.env` local.
 
-## 13. Seguridad (Fase 4)
+## 14. Seguridad (Fase 4)
 
 ### Autenticación por API key y permisos por cliente
 
@@ -815,46 +905,50 @@ existe donde sí se ve la petición HTTP entrante.
 - Guarda `firebase-admin.json`, `.env`, `config/databases.yaml` y `config/clientes.yaml` fuera del control de versiones (ya están en `.gitignore`).
 - `bandit` y `pip-audit` corren en cada CI (ver sección 10) — revisa sus hallazgos antes de ignorarlos.
 
-## 14. Pendientes / lo que deberías revisar según tu caso
+## 15. Pendientes / lo que deberías revisar según tu caso
 
 Las Fases 1 (pruebas de integración y calidad), 2 (contrato de consultas
 unificado), 3 (paginación y rendimiento), 4 (seguridad), 5 (operadores
-de escritura y consistencia) y 6 (esquemas, validación y migraciones)
-del roadmap ya están implementadas: `testcontainers`, cobertura con
-`pytest-cov`, ruff/mypy/pre-commit, el objeto `Consulta`, el tope por
-defecto de `buscar()`, la paginación por cursor, el generador
-`iterar()`, la caché opcional con Redis, el benchmark de rendimiento,
-los índices recomendados, autenticación por API key, permisos por
-cliente, validación de identificadores SQL, rate limiting, redacción de
-campos sensibles, auditoría de escrituras, `bandit`/`pip-audit` en CI,
-`insertar_muchos()`/`actualizar_muchos()` (atómicos de verdad en SQL,
-Redis y Firebase; en Mongo solo si el servidor soporta transacciones
-multi-documento), `upsert()` (atómico nativo en Mongo), transacciones
-reales dentro de SQL (`gestor.transaccion()`), Saga con reintentos por
-paso y tiempo máximo, idempotencia opcional en las operaciones de
-escritura, esquemas por tabla con Pydantic (`AdaptadorConEsquema`),
-`comparar_esquema_sql()`, Alembic (`migrations/`) y el comando de
-introspección (`scripts/generar_esquema.py`). Lo que sigue abierto
-(Fase 7 en adelante):
+de escritura y consistencia), 6 (esquemas, validación y migraciones) y
+7 (observabilidad) del roadmap ya están implementadas: `testcontainers`,
+cobertura con `pytest-cov`, ruff/mypy/pre-commit, el objeto `Consulta`,
+el tope por defecto de `buscar()`, la paginación por cursor, el
+generador `iterar()`, la caché opcional con Redis, el benchmark de
+rendimiento, los índices recomendados, autenticación por API key,
+permisos por cliente, validación de identificadores SQL, rate limiting,
+redacción de campos sensibles, auditoría de escrituras,
+`bandit`/`pip-audit` en CI, `insertar_muchos()`/`actualizar_muchos()`
+(atómicos de verdad en SQL, Redis y Firebase; en Mongo solo si el
+servidor soporta transacciones multi-documento), `upsert()` (atómico
+nativo en Mongo), transacciones reales dentro de SQL
+(`gestor.transaccion()`), Saga con reintentos por paso y tiempo máximo,
+idempotencia opcional en las operaciones de escritura, esquemas por
+tabla con Pydantic (`AdaptadorConEsquema`), `comparar_esquema_sql()`,
+Alembic (`migrations/`), el comando de introspección
+(`scripts/generar_esquema.py`), métricas Prometheus
+(`AdaptadorConObservabilidad`, `/metricas`), un dashboard de ejemplo en
+Grafana, trazas con OpenTelemetry, `request_id` en los logs, y
+`/salud/viva`+`/salud/lista` (liveness/readiness). Lo que sigue abierto
+(Fase 8 en adelante):
 
-- **JWT como alternativa a API key**: el roadmap pedía "API key o JWT"; se implementó API key (ver sección 13). JWT queda como extensión posible, acotada a `ControlAcceso.autenticar()`.
-- **Rate limiting distribuido**: el limitador actual es por proceso (ver sección 13); para un límite exacto con varios workers/réplicas, el contador tendría que vivir en Redis.
+- **JWT como alternativa a API key**: el roadmap pedía "API key o JWT"; se implementó API key (ver sección 14). JWT queda como extensión posible, acotada a `ControlAcceso.autenticar()`.
+- **Rate limiting distribuido**: el limitador actual es por proceso (ver sección 14); para un límite exacto con varios workers/réplicas, el contador tendría que vivir en Redis.
 - **Auditoría de lecturas**: hoy solo se audita escritura/eliminación (como pide el roadmap); auditar también `buscar()` sería mucho más ruido de log y no estaba en el criterio de éxito de la Fase 4.
 - **Transacciones reales en Mongo/Redis/Firebase**: `gestor.transaccion()` hoy solo funciona con SQL (ver sección 7); Mongo podría sumarse con sesiones si siempre corre como replica set, pero eso no se puede asumir por defecto.
 - **ON CONFLICT nativo para `upsert()` en SQL**: la versión actual es "buscar, luego decidir" dentro de una transacción (ver sección 7); una versión por dialecto (`INSERT ... ON CONFLICT` en Postgres/SQLite, `ON DUPLICATE KEY UPDATE` en MySQL) sería más segura ante concurrencia, pero exige que el filtro coincida con una restricción UNIQUE real de la tabla, así que se dejó fuera para no introducir ese acoplamiento implícito sin que quede claro en el código.
 - **`comparar_esquema_sql()` es solo de diagnóstico**: no bloquea el arranque ni `insertar`/`actualizar` si el modelo quedó desactualizado respecto a la tabla real (ver sección 8); hay que correrlo a propósito (manualmente o en CI).
 - **Esquemas en NoSQL son solo de aplicación**: `AdaptadorConEsquema` valida igual en Mongo/Firebase/Redis, pero no hay un "esquema real" de la base contra el cual compararlo (son schemaless por diseño) — `comparar_esquema_sql()`/Alembic son específicos de SQL.
-- **Observabilidad**: métricas Prometheus, trazas OpenTelemetry y
-  `request_id` en los logs (Fase 7).
+- **Rate limiting por IP/cliente en `/metricas`**: ese endpoint no tiene ninguna protección (ni API key ni rate limit) — ver la nota de la sección 11 sobre protegerlo a nivel de red si hace falta.
+- **Trazas sin exportador configurado no se pierden "bonito"**: si `OTEL_EXPORTER_OTLP_ENDPOINT` no está definido, los spans se crean y se descartan en silencio; no hay un aviso en el log de que "la observabilidad está a medias" — es un comportamiento estándar de OpenTelemetry, documentado en la sección 11, pero vale la pena confirmarlo en el arranque si dependes de las trazas.
 - **Más motores NoSQL**: DynamoDB y Elasticsearch no están implementados.
   El patrón para agregarlos es el mismo que con Redis: un adaptador nuevo
   en `adapters/`, una rama en `factory.py` y declarar
   `OPERADORES_SOPORTADOS`.
 - **Rotación automática de credenciales**: el proyecto ya es compatible
-  con gestores de secretos (ver sección 12), pero no incluye lógica
+  con gestores de secretos (ver sección 13), pero no incluye lógica
   propia de rotación; eso lo maneja la plataforma de despliegue.
 
-## 15. Estructura de archivos
+## 16. Estructura de archivos
 
 ```
 universal-db-connector/
@@ -873,6 +967,9 @@ universal-db-connector/
 │   └── versions/
 ├── scripts/
 │   └── generar_esquema.py       # comando de introspección: tabla SQL -> modelo Pydantic (Fase 6)
+├── grafana/
+│   ├── dashboard-ejemplo.json    # dashboard de ejemplo: consultas/seg, latencia p95, errores (Fase 7)
+│   └── prometheus-scrape-ejemplo.yml
 ├── .github/
 │   └── workflows/
 │       └── ci.yml               # lint + pruebas unitarias + pruebas de integración
@@ -904,6 +1001,8 @@ universal-db-connector/
 │   ├── test_idempotencia.py      # AdaptadorConIdempotencia (Fase 5)
 │   ├── test_esquema.py           # AdaptadorConEsquema con un adaptador en memoria (Fase 6)
 │   ├── test_esquema_sql.py       # comparar_esquema_sql/metadata_desde_esquemas/generar_modelo_desde_tabla contra SQLite (Fase 6)
+│   ├── test_observabilidad.py    # AdaptadorConObservabilidad: métricas y trazas (Fase 7)
+│   ├── test_logging_request_id.py  # request_id en los logs, sin dependencias externas (Fase 7)
 │   └── integracion/              # requieren Docker (testcontainers)
 │       ├── conftest.py
 │       ├── test_sql_adapter_integracion.py
@@ -921,13 +1020,14 @@ universal-db-connector/
     ├── auditoria.py               # log de auditoría de escrituras (Fase 4)
     ├── idempotencia.py             # que un reintento no duplique datos (Fase 5)
     ├── esquema.py                  # esquemas con Pydantic, comparar_esquema_sql, Alembic (Fase 6)
+    ├── observabilidad.py           # métricas Prometheus + trazas OpenTelemetry (Fase 7)
     ├── config.py
     ├── factory.py
     ├── manager.py                  # + transaccion() (Fase 5)
     ├── exceptions.py
     ├── reintentos.py
     ├── saga.py                     # + reintentos por paso y tiempo máximo (Fase 5)
-    ├── logging_config.py
+    ├── logging_config.py           # + request_id en cada línea de log (Fase 7)
     └── adapters/
         ├── sql_adapter.py          # + validación de identificadores (Fase 4) + lotes/transaccion/upsert reales (Fase 5)
         ├── mongo_adapter.py        # + upsert nativo, lotes con sesión de transacción (Fase 5)

@@ -36,6 +36,17 @@ entry point): en ese caso el adaptador se envuelve en
 texto (no la clase importada directamente) porque el YAML no puede
 guardar una clase de Python — se resuelve con `importlib` al armar el
 adaptador.
+
+Desde la Fase 7, TODA base se envuelve siempre (no es opcional por
+YAML, a diferencia de lo anterior) en `AdaptadorConObservabilidad`, que
+mide cada operación con métricas Prometheus y trazas OpenTelemetry (ver
+`observabilidad.py`). Se envuelve como la capa MÁS INTERNA (sobre el
+adaptador real, antes de caché/redacción/esquemas/idempotencia) para
+medir el tiempo real de la base, no el tiempo que además tardan las
+demás capas.
+
+Orden final de envoltura (de adentro hacia afuera):
+    adaptador real → observabilidad → caché → redacción → esquemas → idempotencia
 """
 
 import importlib
@@ -47,6 +58,7 @@ from .cache import PREFIJO_CACHE_POR_DEFECTO, TTL_POR_DEFECTO, AdaptadorConCache
 from .esquema import AdaptadorConEsquema
 from .exceptions import ErrorDeConfiguracion, TipoDeBaseNoSoportado
 from .idempotencia import AdaptadorConIdempotencia
+from .observabilidad import AdaptadorConObservabilidad
 from .redaccion import AdaptadorConRedaccion
 
 # Motores SQL que soporta AdaptadorSQL (todos usan la misma clase; solo
@@ -58,6 +70,9 @@ class FabricaAdaptadores:
     @staticmethod
     def crear(nombre: str, configuracion: dict[str, Any]) -> AdaptadorBase:
         adaptador = FabricaAdaptadores._crear_base(nombre, configuracion)
+
+        # Fase 7: siempre activo, como capa más interna (ver docstring del módulo).
+        adaptador = AdaptadorConObservabilidad(adaptador, nombre_base=nombre)
 
         cache_cfg = configuracion.get("cache")
         if cache_cfg:

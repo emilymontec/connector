@@ -101,11 +101,11 @@
  
 **Objetivo:** saber qué está pasando en producción sin adivinar.
  
-- [ ] Exponer métricas en formato Prometheus: consultas por segundo, latencia, errores por base.
-- [ ] Crear un dashboard de ejemplo en Grafana (archivo JSON incluido en el repositorio).
-- [ ] Agregar trazas distribuidas con OpenTelemetry, para seguir una petición a través de la API y las bases.
-- [ ] Agregar un `request_id` a cada petición HTTP y incluirlo en los logs.
-- [ ] Mejorar el endpoint `/salud` para distinguir entre "API viva" y "bases disponibles" (liveness y readiness).
+- [x] Exponer métricas en formato Prometheus: consultas por segundo, latencia, errores por base.
+- [x] Crear un dashboard de ejemplo en Grafana (archivo JSON incluido en el repositorio).
+- [x] Agregar trazas distribuidas con OpenTelemetry, para seguir una petición a través de la API y las bases.
+- [x] Agregar un `request_id` a cada petición HTTP y incluirlo en los logs.
+- [x] Mejorar el endpoint `/salud` para distinguir entre "API viva" y "bases disponibles" (liveness y readiness).
 **Criterio de éxito:** ante un problema de latencia, se puede identificar en menos de cinco minutos qué base o qué consulta lo causa.
  
 ---

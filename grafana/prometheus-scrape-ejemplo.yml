@@ -1,0 +1,16 @@
+# Ejemplo de configuración de Prometheus para scrapear /metricas de la API
+# (ver sección 8 del README). Copia el bloque dentro de tu prometheus.yml:
+#
+#   scrape_configs:
+#     - job_name: universal-db-connector
+#       metrics_path: /metricas
+#       scrape_interval: 15s
+#       static_configs:
+#         - targets: ["localhost:8000"]   # ajusta host:puerto a tu despliegue
+
+scrape_configs:
+  - job_name: universal-db-connector
+    metrics_path: /metricas
+    scrape_interval: 15s
+    static_configs:
+      - targets: ["localhost:8000"]

@@ -12,6 +12,15 @@ pydantic==2.10.3
 # Para versionar cambios de esquema en bases SQL (Fase 6, ver migrations/)
 alembic==1.14.0
 
+# Observabilidad (Fase 7): métricas Prometheus + trazas OpenTelemetry.
+# Revisa que las versiones de opentelemetry-* coincidan entre sí (viajan
+# juntas en un mismo "release train"); estas son las vigentes al escribir esto.
+prometheus-client==0.21.1
+opentelemetry-api==1.29.0
+opentelemetry-sdk==1.29.0
+opentelemetry-exporter-otlp-proto-http==1.29.0
+opentelemetry-instrumentation-fastapi==0.50b0
+
 # Para exponer el conector como servicio HTTP (api/main.py)
 fastapi==0.115.6
 uvicorn==0.34.0

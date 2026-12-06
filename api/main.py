@@ -7,7 +7,10 @@ Ejecutar en desarrollo:
     uvicorn api.main:app --reload --port 8000
 
 Endpoints:
-    GET    /salud                                   → estado de todas las conexiones (no requiere API key)
+    GET    /salud/viva                                → liveness: el proceso responde (no toca bases, no requiere API key)
+    GET    /salud/lista                               → readiness: estado real de cada base (no requiere API key)
+    GET    /salud                                      → alias de /salud/lista (compatibilidad con versiones previas)
+    GET    /metricas                                   → métricas en formato Prometheus (no requiere API key)
     POST   /{base}/{coleccion}/buscar                → body: {"filtro": {...}}
     POST   /{base}/{coleccion}                       → body: {"datos": {...}}         (insertar)
     PUT    /{base}/{coleccion}                        → body: {"filtro": {...}, "datos": {...}} (actualizar)
@@ -28,15 +31,32 @@ Fase 5: cualquier endpoint de escritura acepta el header opcional
 resultado de la primera vez sin repetir la operación; si la base no
 tiene idempotencia configurada, el header simplemente se ignora (no es
 un error pedirlo donde no está disponible).
+
+Fase 7 (observabilidad):
+  - Cada petición recibe un `request_id` (se reutiliza el header
+    `X-Request-ID` si el cliente ya mandó uno, o se genera un `uuid4`
+    nuevo) que queda en la respuesta (mismo header) y en TODAS las
+    líneas de log que esa petición genere — incluyendo las de
+    adaptadores internos, gracias al filtro de `logging_config.py`.
+  - `/metricas` expone contadores/histogramas de Prometheus por base,
+    operación y resultado (ver `observabilidad.py`).
+  - Si `opentelemetry-instrumentation-fastapi` está instalado, cada
+    petición HTTP abre un span que contiene anidados los spans de cada
+    operación de base que haga esa petición — una traza completa se
+    puede seguir de principio a fin.
 """
 
 import inspect
 import os
 import sys
+import time
+import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import PlainTextResponse
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from pydantic import BaseModel
 
 from universal_db import GestorBases
@@ -47,11 +67,13 @@ from universal_db.exceptions import (
     ErrorDeAutenticacion,
     ErrorDePermiso,
 )
-from universal_db.logging_config import configurar_logging
+from universal_db.logging_config import configurar_logging, establecer_id_peticion, restablecer_id_peticion
+from universal_db.observabilidad import configurar_observabilidad
 from universal_db.rate_limit import LimitadorPeticiones
 from universal_db.redaccion import AdaptadorConRedaccion
 
 configurar_logging()
+configurar_observabilidad()
 
 app = FastAPI(
     title="Conector Universal de Bases de Datos",
@@ -59,9 +81,37 @@ app = FastAPI(
     version="0.1.0",
 )
 
+try:
+    from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+
+    FastAPIInstrumentor.instrument_app(app)
+except ImportError:
+    # Opcional: sin este paquete, los spans de cada operación de base
+    # igual se crean (ver observabilidad.py), solo que no quedan
+    # anidados dentro de un span de la petición HTTP en sí.
+    pass
+
 gestor = GestorBases()
 control_acceso: ControlAcceso | None = None
 limitador = LimitadorPeticiones(peticiones_por_minuto=int(os.environ.get("RATE_LIMIT_POR_MINUTO", "60")))
+
+
+@app.middleware("http")
+async def middleware_request_id(request: Request, call_next):
+    """Fase 7: fija un `request_id` para toda la petición y lo devuelve en la respuesta.
+
+    Se reutiliza el header `X-Request-ID` si el cliente ya mandó uno
+    (útil cuando hay un API gateway o balanceador por delante que ya
+    genera uno), o se genera un `uuid4` nuevo si no.
+    """
+    id_peticion = request.headers.get("X-Request-ID", str(uuid.uuid4()))
+    token = establecer_id_peticion(id_peticion)
+    try:
+        respuesta = await call_next(request)
+    finally:
+        restablecer_id_peticion(token)
+    respuesta.headers["X-Request-ID"] = id_peticion
+    return respuesta
 
 
 @app.on_event("startup")
@@ -169,12 +219,50 @@ def _autorizar(cliente: Cliente, base: str, tabla: str, operacion: str) -> None:
         raise HTTPException(status_code=403, detail=str(error)) from error
 
 
+@app.get("/salud/viva")
+def salud_viva():
+    """Liveness: el proceso responde. NO toca ninguna base — si esto falla, hay que reiniciar el proceso.
+
+    Un orquestador (Docker/Kubernetes) usa esto para decidir si el
+    contenedor está "colgado" y necesita reiniciarse, sin importar si
+    las bases de datos están arriba o no (eso es `/salud/lista`).
+    """
+    return {"vivo": True}
+
+
+@app.get("/salud/lista")
+def salud_lista(response: Response):
+    """Readiness: estado real de cada base. Si alguna falla, responde 503.
+
+    Un orquestador usa esto para decidir si el proceso puede recibir
+    tráfico ahora mismo — a diferencia de liveness, esto SÍ puede fallar
+    temporalmente (una base reiniciando) sin que haga falta reiniciar
+    el proceso en sí.
+    """
+    estado = gestor.probar_todas()
+    if not all(estado.values()):
+        response.status_code = 503
+    return estado
+
+
 @app.get("/salud")
-def salud():
-    # Deliberadamente sin autenticación: es el endpoint que usa el propio
-    # orquestador (Docker/Kubernetes) para saber si la app sigue viva, y
-    # no expone datos de ninguna base, solo True/False por nombre.
-    return gestor.probar_todas()
+def salud(response: Response):
+    """Alias de `/salud/lista`, por compatibilidad con versiones previas de esta API."""
+    return salud_lista(response)
+
+
+@app.get("/metricas")
+def metricas():
+    """Métricas en formato Prometheus (Fase 7): apunta tu Prometheus a esta ruta.
+
+    Deliberadamente sin autenticación, igual que `/salud`: es un
+    endpoint operativo (lo scrapea Prometheus, no un cliente de datos),
+    y no expone valores de filas — solo contadores y latencias
+    agregadas por base/operación. Si tu red exige protegerlo igual,
+    hazlo a nivel de red (firewall/NetworkPolicy), no con las API keys
+    de clientes de datos.
+    """
+    return PlainTextResponse(generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.post("/{base}/{coleccion}/buscar")

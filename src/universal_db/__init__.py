@@ -14,6 +14,7 @@ from .esquema import (
 from .factory import FabricaAdaptadores
 from .idempotencia import AdaptadorConIdempotencia
 from .manager import GestorBases
+from .observabilidad import AdaptadorConObservabilidad, configurar_observabilidad
 from .rate_limit import LimitadorPeticiones
 from .redaccion import AdaptadorConRedaccion
 from .saga import ErrorDeSaga, Paso, Saga
@@ -38,6 +39,8 @@ __all__ = [
     "comparar_esquema_sql",
     "generar_modelo_desde_tabla",
     "metadata_desde_esquemas",
+    "AdaptadorConObservabilidad",
+    "configurar_observabilidad",
     "Saga",
     "Paso",
     "ErrorDeSaga",
